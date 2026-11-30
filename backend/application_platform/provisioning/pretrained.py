@@ -194,10 +194,17 @@ def is_pretrained_context(ctx: Any) -> bool:
     return False
 
 
+def predict_with_pretrained(*args: Any, **kwargs: Any) -> dict:
+    """Compatibility re-export from wiring.py to satisfy consumers importing from pretrained."""
+    from .wiring import predict_with_pretrained as _predict
+    return _predict(*args, **kwargs)
+
+
 __all__ = [
     "PretrainedModelRecord",
     "PretrainedModelContext",
     "load_chbmit_pretrained",
     "is_pretrained_context",
+    "predict_with_pretrained",
     "FEATURE_NAMES",
 ]

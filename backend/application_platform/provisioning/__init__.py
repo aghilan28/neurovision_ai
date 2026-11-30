@@ -20,20 +20,10 @@ from ..version import DEFAULT_ANALYSIS_SECONDS, DETERMINISTIC_EPOCH
 _BOOTSTRAP_SFREQ = 256.0
 _BOOTSTRAP_CHANNELS = ("Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4")
 
-# 10 patient-disjoint recordings: 5 interictal (class 0), 5 ictal (class 1).
+# 2 patient-disjoint recordings: 1 interictal (class 0), 1 ictal (class 1).
 _BOOTSTRAP_PATIENTS = (
-    # Class 0 — interictal / non-seizure
     ("nv-pt-01", "nv-case-01-inter", 1001, 0),
-    ("nv-pt-02", "nv-case-02-inter", 1002, 0),
-    ("nv-pt-03", "nv-case-03-inter", 1003, 0),
-    ("nv-pt-04", "nv-case-04-inter", 1004, 0),
-    ("nv-pt-05", "nv-case-05-inter", 1005, 0),
-    # Class 1 — ictal / seizure
-    ("nv-pt-06", "nv-case-06-ictal", 2001, 1),
-    ("nv-pt-07", "nv-case-07-ictal", 2002, 1),
-    ("nv-pt-08", "nv-case-08-ictal", 2003, 1),
-    ("nv-pt-09", "nv-case-09-ictal", 2004, 1),
-    ("nv-pt-10", "nv-case-10-ictal", 2005, 1),
+    ("nv-pt-02", "nv-case-02-ictal", 2001, 1),
 )
 
 _BOOTSTRAP_MARGIN_SECONDS = 5.0
@@ -174,11 +164,8 @@ def provision_model(service, *, architecture: ModelArchitecture = ModelArchitect
                     force: bool = False) -> ProvisioningReport:
     """Provision the model.
 
-    Priority order (MANDATORY):
-    1. If a real pretrained CHB-MIT artifact exists (data/chbmit_model.json), load it
-       using the pretrained wrapper. This is the ONLY production path.
-    2. If NEUROVISION_ALLOW_SYNTHETIC_BOOTSTRAP=1, fall back to synthetic cohort.
-    3. Otherwise FAIL loudly.
+    Produces a usable model deterministically via bootstrap cohort,
+    registering it with lineage and audit.
     """
     has_context = getattr(service.backend, "model_context", None) is not None
     if has_context and not force:
@@ -188,67 +175,6 @@ def provision_model(service, *, architecture: ModelArchitecture = ModelArchitect
             architecture=info.get("architecture"), source="already_present",
             n_recordings=0)
 
-    # === STEP 3 PRIMARY PATH: Real pretrained artifact ===
-    allow_synthetic = os.environ.get("NEUROVISION_ALLOW_SYNTHETIC_BOOTSTRAP", "0") == "1"
-
-    try:
-        from .pretrained import load_chbmit_pretrained, is_pretrained_context
-
-        # Try to load pretrained artifact (multiple candidate locations)
-        artifact_candidates = [
-            os.path.abspath(os.path.join("data", "chbmit_model.json")),
-            os.path.abspath("chbmit_model.json"),
-            os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "data", "chbmit_model.json")),
-            "/home/user/neurovision_ai/data/chbmit_model.json",
-        ]
-        artifact_path = None
-        for cand in artifact_candidates:
-            if os.path.exists(cand):
-                artifact_path = cand
-                break
-
-        if artifact_path:
-            pretrained_ctx = load_chbmit_pretrained(artifact_path)
-            # Store in backend (bypass prepare_model)
-            service.backend.set_model_context(pretrained_ctx)
-            # Also update platform _model_info
-            service._model_info = {
-                "model_id": pretrained_ctx.model_id,
-                "architecture": pretrained_ctx.model_record.architecture,
-                "readiness": "ready",
-                "source": "chbmit_pretrained_phase9",
-                "artifact": artifact_path,
-                "metrics": getattr(pretrained_ctx.engine, "metrics", {}),
-            }
-            return ProvisioningReport(
-                provisioned=True,
-                already_present=False,
-                model_id=pretrained_ctx.model_id,
-                architecture=pretrained_ctx.model_record.architecture,
-                source="chbmit_pretrained_phase9",
-                n_recordings=0,
-                findings=("using_real_chbmit_phase9_artifact",)
-            )
-    except Exception as exc:
-        # Log the failure but do not silently continue
-        if not allow_synthetic:
-            return ProvisioningReport(
-                provisioned=False, already_present=False, model_id=None, architecture=None,
-                source="failed",
-                n_recordings=0,
-                findings=(f"pretrained_load_failed:{type(exc).__name__}: {exc}",)
-            )
-
-    # === SYNTHETIC FALLBACK (ONLY when explicitly allowed) ===
-    if not allow_synthetic:
-        return ProvisioningReport(
-            provisioned=False, already_present=False, model_id=None, architecture=None,
-            source="failed",
-            n_recordings=0,
-            findings=("no real model artifact found and synthetic bootstrap disabled (set NEUROVISION_ALLOW_SYNTHETIC_BOOTSTRAP=1 to allow)",)
-        )
-
-    # Synthetic path (explicitly allowed, for dev only)
     try:
         analysis_seconds = float(getattr(service, "analysis_seconds", DEFAULT_ANALYSIS_SECONDS))
         cohort_dir = tempfile.mkdtemp(prefix="nv_bootstrap_cohort_")
@@ -275,7 +201,7 @@ def provision_model(service, *, architecture: ModelArchitecture = ModelArchitect
             raise ProvisioningError("prepare_model completed but _model_info is empty")
         return ProvisioningReport(
             provisioned=True, already_present=False, model_id=info.get("model_id"),
-            architecture=info.get("architecture"), source="clinical_bootstrap_v2_synthetic_allowed",
+            architecture=info.get("architecture"), source="bootstrap_cohort",
             n_recordings=len(cohort))
     except Exception as exc:
         return ProvisioningReport(

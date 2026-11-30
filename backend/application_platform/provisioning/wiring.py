@@ -25,6 +25,7 @@ def get_window_features_from_processed(
     processed_asset: Any,
     window_seconds: float = 4.0,
     sfreq_fallback: float = 256.0,
+    processed_store: Any = None,
 ) -> Tuple[np.ndarray, float]:
     """Extract a representative window from processed signal and compute training-time features.
 
@@ -33,40 +34,66 @@ def get_window_features_from_processed(
     """
     import numpy as np
 
-    # processed_asset expected to have .data or similar; adapt to platform conventions
     data = None
     sfreq = sfreq_fallback
 
-    # Common shapes in this codebase:
-    # - asset.data : np.ndarray (channels, samples)
-    # - asset.signal or asset.processed_signal
-    # - asset.metadata.sampling_frequency
+    # 1. If processed_asset is a domain ProcessedEEGRecord with storage and processed_signal:
+    if hasattr(processed_asset, "processed_signal") and hasattr(processed_asset, "storage"):
+        store = processed_store or getattr(processed_asset, "_store", None)
+        if store is not None:
+            try:
+                from backend.feature_engineering.service import load_processed_signal
+                data, sfreq, _ = load_processed_signal(store, processed_asset)
+            except Exception:
+                data = None
 
-    if hasattr(processed_asset, "data") and processed_asset.data is not None:
-        data = np.asarray(processed_asset.data, dtype=np.float64)
-    elif hasattr(processed_asset, "signal") and processed_asset.signal is not None:
-        data = np.asarray(processed_asset.signal, dtype=np.float64)
-    elif hasattr(processed_asset, "processed_signal"):
-        data = np.asarray(processed_asset.processed_signal, dtype=np.float64)
-    else:
-        # Try to find array attribute
-        for attr in ("array", "values", "eeg", "raw"):
-            if hasattr(processed_asset, attr):
-                candidate = getattr(processed_asset, attr)
-                if isinstance(candidate, np.ndarray):
-                    data = candidate.astype(np.float64)
-                    break
+    # 2. Direct array attributes on processed_asset
+    if data is None:
+        if hasattr(processed_asset, "data") and processed_asset.data is not None:
+            if isinstance(processed_asset.data, np.ndarray):
+                data = processed_asset.data.astype(np.float64)
+            elif not hasattr(processed_asset.data, "sampling_frequency"):
+                try:
+                    data = np.asarray(processed_asset.data, dtype=np.float64)
+                except (TypeError, ValueError):
+                    pass
+        elif hasattr(processed_asset, "processed_signal"):
+            cand = processed_asset.processed_signal
+            if isinstance(cand, np.ndarray):
+                data = cand.astype(np.float64)
+        elif hasattr(processed_asset, "signal"):
+            cand = processed_asset.signal
+            if isinstance(cand, np.ndarray):
+                data = cand.astype(np.float64)
+        else:
+            for attr in ("array", "values", "eeg", "raw"):
+                if hasattr(processed_asset, attr):
+                    cand = getattr(processed_asset, attr)
+                    if isinstance(cand, np.ndarray):
+                        data = cand.astype(np.float64)
+                        break
 
     if data is None or data.size == 0:
         raise ValueError("Could not extract numeric data from processed asset")
 
     # Sampling frequency
-    if hasattr(processed_asset, "metadata") and hasattr(processed_asset.metadata, "sampling_frequency"):
-        sfreq = float(processed_asset.metadata.sampling_frequency) or sfreq
+    if hasattr(processed_asset, "processed_signal") and hasattr(processed_asset.processed_signal, "sampling_frequency"):
+        sfreq = float(processed_asset.processed_signal.sampling_frequency) or sfreq
+    elif hasattr(processed_asset, "metadata") and hasattr(processed_asset.metadata, "sampling_frequency"):
+        try:
+            sfreq = float(processed_asset.metadata.sampling_frequency) or sfreq
+        except (TypeError, ValueError):
+            pass
     elif hasattr(processed_asset, "sampling_frequency"):
-        sfreq = float(processed_asset.sampling_frequency) or sfreq
+        try:
+            sfreq = float(processed_asset.sampling_frequency) or sfreq
+        except (TypeError, ValueError):
+            pass
     elif hasattr(processed_asset, "sfreq"):
-        sfreq = float(processed_asset.sfreq) or sfreq
+        try:
+            sfreq = float(processed_asset.sfreq) or sfreq
+        except (TypeError, ValueError):
+            pass
 
     # Pick a central window (4s)
     n_samples = data.shape[1] if data.ndim == 2 else len(data)
@@ -90,6 +117,7 @@ def predict_with_pretrained(
     processed_asset: Any,
     *,
     window_seconds: float = 4.0,
+    processed_store: Any = None,
 ) -> dict:
     """Run inference using pretrained CHBMIT artifact + training-time features.
 
@@ -108,7 +136,7 @@ def predict_with_pretrained(
     ctx: PretrainedModelContext = model_context  # type: ignore
 
     row, sfreq = get_window_features_from_processed(
-        processed_asset, window_seconds=window_seconds
+        processed_asset, window_seconds=window_seconds, processed_store=processed_store
     )
 
     # Must be exactly the same shape the model was trained on

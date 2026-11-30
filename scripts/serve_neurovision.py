@@ -20,5 +20,7 @@ from backend.application_platform.server.factory import build_application
 if __name__ == "__main__":
     config = load_config()
     _, app = build_application(config)
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "10000")),
-                log_level=config.log_level.value, reload=False)
+    # Respect PORT environment variable if explicitly set; otherwise default to config.port (8000)
+    effective_port = int(os.environ.get("PORT", str(config.port)))
+    uvicorn.run(app, host=config.host if config.host != "127.0.0.1" else "0.0.0.0",
+                port=effective_port, log_level=config.log_level.value, reload=False)

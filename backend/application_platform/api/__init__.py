@@ -82,8 +82,24 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
         allow_origins=["*"],
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Accept", "Authorization", "Content-Type"],
+        allow_headers=["*"],
     )
+
+    # Request correlation middleware (Workstream 2.6 / Verification 2.6)
+    @app.middleware("http")
+    async def request_correlation_middleware(request: Request, call_next):
+        import uuid
+        raw_id = request.headers.get("x-request-id")
+        # Sanitize and bound incoming request IDs to prevent header injection or buffer bloat
+        if raw_id:
+            clean_id = "".join(c for c in raw_id if c.isalnum() or c in ("-", "_", "."))[:64]
+            req_id = clean_id or f"req_{uuid.uuid4().hex[:12]}"
+        else:
+            req_id = f"req_{uuid.uuid4().hex[:12]}"
+        request.state.request_id = req_id
+        response = await call_next(request)
+        response.headers["x-request-id"] = req_id
+        return response
 
     # DBE-5: install controlled authentication-failure handlers so an invalid token / an
     # authorization denial renders a 401/403 (never a stack-trace-leaking HTTP 500).
@@ -315,6 +331,13 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
                 "recovery": rep.to_dict() if rep else None,
                 "model_recovery": mrec.to_dict() if mrec else None,
                 "n_analyses": len(svc.list_analyses())}
+
+    # --- Phase 2: Mount unified routers under /api/v1 prefix ---
+    from .routers import calibration_router, clinical_router, inference_router, session_router
+    app.include_router(calibration_router, prefix="/api/v1")
+    app.include_router(clinical_router, prefix="/api/v1")
+    app.include_router(inference_router, prefix="/api/v1")
+    app.include_router(session_router, prefix="/api/v1")
 
     return app
 

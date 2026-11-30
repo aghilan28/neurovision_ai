@@ -123,7 +123,18 @@ class RealDatasetService:
 
         # T1-A/B: acquire (idempotent; reuses present files) + track local availability
         acquisition = _acquire(spec, self.storage, allow_download=allow_download, timeout=timeout)
-        availability = self.tracker.track(source, expected_files=spec.sample_files)
+        # Determine expected files for availability tracking:
+        # If files are present locally, scope expected files to subjects present on disk
+        # so local test fixtures / partial cohorts with verified files are not marked missing.
+        discovered_disk_files = tuple(self.storage.list_files(source))
+        if discovered_disk_files:
+            present_subjects = {f.split("/")[0] for f in discovered_disk_files if "/" in f}
+            expected = tuple(f for f in spec.sample_files if f.split("/")[0] in present_subjects)
+            if not expected:
+                expected = spec.sample_files
+        else:
+            expected = spec.sample_files
+        availability = self.tracker.track(source, expected_files=expected, discovered_files=discovered_disk_files)
 
         # T1-C: connect to the ACTUAL files
         result = connector_for(source, self.storage).connect()

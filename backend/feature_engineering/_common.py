@@ -47,7 +47,7 @@ def band_power(freqs: np.ndarray, psd: np.ndarray, lo: float, hi: float) -> floa
     mask = (freqs >= lo) & (freqs < hi)
     if not np.any(mask):
         return 0.0
-    return float(np.trapezoid(psd[mask], freqs[mask]))
+    return float(np.trapz(psd[mask], freqs[mask]))
 
 
 def region_of_label(label: str) -> str:

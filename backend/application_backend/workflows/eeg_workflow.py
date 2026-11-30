@@ -129,8 +129,9 @@ class EegWorkflowService:
             # CRITICAL: Use training-time feature pipeline (Bug 2 fix)
             # Do NOT call feature_service.generate_features
             try:
+                proc_store = getattr(self.signal_service, "processed_store", None)
                 pretrained_result = predict_with_pretrained(
-                    model_context, processed, window_seconds=4.0
+                    model_context, processed, window_seconds=4.0, processed_store=proc_store
                 )
             except Exception as exc:
                 return WorkflowOutcome(accepted=False, reason=f"pretrained_inference_failed:{exc}")

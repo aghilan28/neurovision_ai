@@ -48,6 +48,9 @@ _LANDING_PAGE = _find_upwards("code.html")       # LANDING PAGE (served at /)
 _AUTH_PAGE = _find_upwards("auth.html")           # authentication portal
 _UPLOAD_PAGE = _find_upwards("upload.html")       # upload & analysis sequence
 _DASHBOARD_PAGE = _find_upwards("dashboard.html") # authenticated Command Center
+_ANALYSIS_PAGE = _find_upwards("analysis.html")   # analysis page
+_PREDICTION_PAGE = _find_upwards("placeholder.html") # prediction workspace
+_REPORTS_PAGE = _find_upwards("placeholder.html")    # reports workspace
 _PLACEHOLDER_PAGE = _find_upwards("placeholder.html") # workspace placeholders
 _TELEMETRY_FILE = _find_upwards("production_output.json") # engine telemetry
 _STATIC_DIR = _PROJECT_ROOT / "static"
@@ -98,6 +101,10 @@ def mount_landing_page(app: FastAPI) -> None:
     app.add_api_route("/upload", _serve(_UPLOAD_PAGE), methods=["GET"], include_in_schema=False)
     # Authenticated Command Center (post-login destination).
     app.add_api_route("/dashboard", _serve(_DASHBOARD_PAGE), methods=["GET"], include_in_schema=False)
+    # Analysis, prediction and reports routes
+    app.add_api_route("/analysis", _serve(_ANALYSIS_PAGE), methods=["GET"], include_in_schema=False)
+    app.add_api_route("/prediction", _serve(_PREDICTION_PAGE), methods=["GET"], include_in_schema=False)
+    app.add_api_route("/reports", _serve(_REPORTS_PAGE), methods=["GET"], include_in_schema=False)
     # Future workspace placeholders (phase 1: routes are wired so navigation never 404s).
     app.add_api_route("/patients", _serve(_PLACEHOLDER_PAGE), methods=["GET"], include_in_schema=False)
     app.add_api_route("/export", _serve(_PLACEHOLDER_PAGE), methods=["GET"], include_in_schema=False)

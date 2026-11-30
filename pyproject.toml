@@ -21,7 +21,7 @@ requires-python = ">=3.10"
 # scipy for real EEG file ingestion (EDF/EDF+/BDF/BDF+/FIF/SET); these are used
 # only by backend/eeg_foundation and never enter a reproducibility hash.
 dependencies = [
-    "numpy==2.4.6",
+    "numpy==1.26.4",
     "mne==1.12.1",
     "scipy==1.17.1",
 ]
@@ -54,4 +54,5 @@ filterwarnings = [
     "ignore::DeprecationWarning:numpy",
     "ignore::DeprecationWarning:dateutil",
     "ignore::DeprecationWarning:pymatreader",
+    'ignore:The anyio\.abc\.BlockingPortal alias is deprecated:DeprecationWarning:anyio\._lazyimport',
 ]

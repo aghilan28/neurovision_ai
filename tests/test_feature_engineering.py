@@ -26,7 +26,7 @@ from backend.feature_engineering import (
     FeatureVector, FeatureAssetStatus, mint_identity, validate_identity, IdentityError,
     make_feature_audit_log,
 )
-from backend.feature_engineering._common import REGION_NAMES
+from backend.feature_engineering._common import REGION_NAMES, band_power
 from backend.feature_engineering.schemas import ENTITY_CONTRACTS, validate_entity
 
 import _eeg_fixtures as fx
@@ -356,3 +356,27 @@ def test_feature_engineering_respects_boundaries():
             assert not (set(roots) & forbidden), f"{path} imports forbidden module {roots}"
             uses_scipy = uses_scipy or "scipy" in roots
     assert uses_scipy, "feature engines must use real DSP (scipy)"
+
+
+def test_band_power_numerical_integration():
+    """Verify band_power() integration using known frequency and power arrays."""
+    # Frequencies: 0 to 10 Hz, step 1 Hz
+    freqs = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
+    # Linear PSD: f(x) = 2 * x -> integral over [2.0, 5.0) is integral of 2x from 2 to 4
+    # Mask [2.0, 5.0) selects freqs [2.0, 3.0, 4.0] with psd [4.0, 6.0, 8.0]
+    # Trapezoid rule: (4.0 + 6.0)/2 * 1 + (6.0 + 8.0)/2 * 1 = 5.0 + 7.0 = 12.0
+    psd_linear = 2.0 * freqs
+    power_linear = band_power(freqs, psd_linear, lo=2.0, hi=5.0)
+    assert isinstance(power_linear, float)
+    assert np.isclose(power_linear, 12.0)
+
+    # Constant PSD: f(x) = 3.0 over [1.0, 4.0) -> freqs [1.0, 2.0, 3.0], psd [3.0, 3.0, 3.0]
+    # Area = width (2.0) * height (3.0) = 6.0
+    psd_const = np.full_like(freqs, 3.0)
+    power_const = band_power(freqs, psd_const, lo=1.0, hi=4.0)
+    assert np.isclose(power_const, 6.0)
+
+    # Empty interval -> returns 0.0
+    power_empty = band_power(freqs, psd_linear, lo=15.0, hi=20.0)
+    assert power_empty == 0.0
+
