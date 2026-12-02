@@ -85,8 +85,9 @@ def test_calibration_and_session_routes(eeg_fixtures):
     cookie = r_patch.cookies.get("nv_dev_session")
     assert cookie is not None
 
-    # 3. Get session with cookie
-    r_sess = client.get("/api/v1/session/current", cookies={"nv_dev_session": cookie})
+    # 3. Get session with cookie via client.cookies or Cookie header to avoid httpx DeprecationWarning
+    client.cookies.set("nv_dev_session", cookie)
+    r_sess = client.get("/api/v1/session/current")
     assert r_sess.status_code == 200
     assert r_sess.json()["active_session"]["include_in_report"] is True
 
@@ -135,26 +136,33 @@ def test_session_security_and_isolation(eeg_fixtures):
     _svc, app = build_application(load_config({}))
     with TestClient(app) as client:
         # 1. Unauthenticated client A posts session and receives server-issued cookie
+        client.cookies.clear()
         r1 = client.post("/api/v1/session/current", json={"include_in_report": True})
         assert r1.status_code == 200
-        cookie_a = r1.cookies.get("nv_dev_session")
+        cookie_a = r1.cookies.get("nv_dev_session") or client.cookies.get("nv_dev_session")
         assert cookie_a is not None
 
         # 2. Unauthenticated client B attempts to guess or forge a cookie -> rejected
-        r_forged = client.get("/api/v1/session/current", cookies={"nv_dev_session": "forged_sess_id.fake_sig"})
+        client.cookies.clear()
+        client.cookies.set("nv_dev_session", "forged_sess_id.fake_sig")
+        r_forged = client.get("/api/v1/session/current")
         assert r_forged.status_code == 200
         assert r_forged.json()["active_session"] is None
         # Client B cannot claim an arbitrary client ID header
+        client.cookies.clear()
         r_header = client.get("/api/v1/session/current", headers={"x-client-id": "client_alpha"})
         assert r_header.status_code == 200
         assert r_header.json()["active_session"] is None
 
         # 3. Client A using their valid server-issued signed cookie retrieves their session
-        r1_get = client.get("/api/v1/session/current", cookies={"nv_dev_session": cookie_a})
+        client.cookies.clear()
+        client.cookies.set("nv_dev_session", cookie_a)
+        r1_get = client.get("/api/v1/session/current")
         assert r1_get.status_code == 200
         assert r1_get.json()["active_session"]["include_in_report"] is True
 
         # 4. Authenticated user isolation
+        client.cookies.clear()
         client.post("/v1/auth/register", json={"username": "dr_verification", "password": "password123", "roles": ["clinician"]})
         login_res = client.post("/v1/auth/login", json={"username": "dr_verification", "password": "password123"}).json()
         token = login_res["token"]
@@ -163,7 +171,9 @@ def test_session_security_and_isolation(eeg_fixtures):
         assert r_auth.status_code == 200
 
         # Unauthenticated client (even with forged headers or cookie) cannot access authenticated session
-        r_unauth = client.get("/api/v1/session/current", cookies={"nv_dev_session": cookie_a})
+        client.cookies.clear()
+        client.cookies.set("nv_dev_session", cookie_a)
+        r_unauth = client.get("/api/v1/session/current")
         assert r_unauth.status_code == 200
         # Remains client A's own session, never the doctor's authenticated session
         assert r_unauth.json()["active_session"] is not None

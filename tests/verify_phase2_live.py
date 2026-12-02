@@ -98,7 +98,9 @@ def run_live_verifications():
         assert cookie is not None, "Server must issue a signed nv_dev_session cookie"
 
         # Subsequent request with cookie retrieves the updated session
-        r_sess_get = client.get("/api/v1/session/current", cookies={"nv_dev_session": cookie})
+        client.cookies.clear()
+        client.cookies.set("nv_dev_session", cookie)
+        r_sess_get = client.get("/api/v1/session/current")
         print(f"[SESSION] GET /api/v1/session/current -> HTTP {r_sess_get.status_code}")
         assert r_sess_get.status_code == 200
         assert r_sess_get.json()["active_session"]["include_in_report"] is True
