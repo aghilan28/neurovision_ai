@@ -61,11 +61,11 @@ def validate_eeg_bytes(content: bytes, filename: str) -> UploadValidation:
         return UploadValidation(False, None, 0.0, 0, 0.0, (), tuple(findings))
     add("non_empty", True, f"{len(content)} bytes")
 
-    suffix = os.path.splitext(filename)[1] or ".edf"
-    tmp = tempfile.mktemp(suffix=suffix)
+    suffix = os.path.splitext(os.path.basename(filename))[1] or ".edf"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as fh:
+        tmp = fh.name
+        fh.write(bytes(content))
     try:
-        with open(tmp, "wb") as fh:
-            fh.write(bytes(content))
         detected, _ = detect_format(tmp)
         fmt_family = detected.family if detected else None
         supported = fmt_family in ("EDF", "BDF")
@@ -98,9 +98,9 @@ def prepare_bounded_segment(content: bytes, filename: str, *, analysis_seconds: 
     intact by the caller; this only produces the bounded analysis input. Falls back to the
     original bytes if cropping is unnecessary or unavailable.
     """
-    suffix = os.path.splitext(filename)[1] or ".edf"
-    src = tempfile.mktemp(suffix=suffix)
-    with open(src, "wb") as fh:
+    suffix = os.path.splitext(os.path.basename(filename))[1] or ".edf"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as fh:
+        src = fh.name
         fh.write(bytes(content))
     keep_src = False
     try:
@@ -122,7 +122,8 @@ def prepare_bounded_segment(content: bytes, filename: str, *, analysis_seconds: 
             seg = raw.copy().crop(tmax=analysis_seconds)
             data = seg.get_data()  # [C, T] volts
             ch = list(seg.ch_names)
-        out = tempfile.mktemp(suffix=".edf")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".edf") as fh_out:
+            out = fh_out.name
         _write_minimal_edf(out, data, sfreq, ch)
         fp = hash_obj({"bytes": sha256_of_file(out)})
         return out, fp, os.path.getsize(out)

@@ -24,9 +24,11 @@ the real HTTP surface deterministically in tests + the verification script.
 from __future__ import annotations
 
 import base64
+from datetime import timedelta
+import secrets
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
@@ -35,6 +37,15 @@ from ..service import ApplicationPlatformError, ApplicationPlatformService
 from ..version import API_V1, APPLICATION_PLATFORM_VERSION
 from backend.application_backend.models.domain import ApiOperation
 from ..security import AuthenticationFailure, register_security_exception_handlers
+from ..security.authorization import (
+    AuthContext,
+    AuthorizationError,
+    check_rate_limit,
+    check_study_access,
+    hash_csrf_token,
+    record_security_audit,
+)
+from .dependencies import require_auth, require_csrf, require_roles
 
 
 # --- typed request contracts -------------------------------------------------
@@ -73,16 +84,25 @@ class AnalyzeBody(BaseModel):
     case_key: Optional[str] = None
 
 
-def create_app(service: ApplicationPlatformService) -> FastAPI:
+def create_app(service: ApplicationPlatformService, *, config: Optional[Any] = None) -> FastAPI:
     app = FastAPI(title="NeuroVision Application API",
                   version=APPLICATION_PLATFORM_VERSION,
                   description="Real EEG upload -> prediction -> report product API (Track 3).")
+    # Attach service and persistence handles directly on app.state so both create_app()
+    # and build_application() expose consistent DI state for all routers.
+    app.state.service = service
+    app.state.config = config
+    app.state.db = getattr(service, "_db", None)
+    app.state.blob_store = getattr(service, "_blob_store", None)
+    app.state._rate_limit_fallback = {}
+
+    cors_origins = list(getattr(config, "cors_origins", ()) or ()) if config is not None else []
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["*"],
+        allow_origins=cors_origins,
+        allow_credentials=bool(cors_origins),
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Request-ID"],
     )
 
     # Request correlation middleware (Workstream 2.6 / Verification 2.6)
@@ -150,21 +170,151 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
             body["recovery"] = rec.to_dict()
         return body
 
+    def _enforce_register_policy(request: Request, roles: Optional[list[str]]) -> None:
+        cfg = getattr(request.app.state, "config", None)
+        db_mgr = getattr(request.app.state, "db", None)
+        client_ip = request.client.host if request.client else "unknown"
+        check_rate_limit(
+            db_mgr,
+            bucket_key=f"register:{client_ip}",
+            max_attempts=10,
+            window_seconds=300,
+            fallback_store=app.state._rate_limit_fallback,
+        )
+        if cfg is not None and getattr(cfg, "is_production", False) and not getattr(cfg, "enable_local_register", False):
+            raise HTTPException(status_code=403, detail="Public self-registration is disabled in production.")
+        if roles and any(str(r).lower() == "admin" for r in roles):
+            raise HTTPException(status_code=403, detail="Self-assignment of administrator role is forbidden.")
+
+    def _perform_local_login(request: Request, username: str, password: str, response: Response):
+        cfg = getattr(request.app.state, "config", None)
+        db_mgr = getattr(request.app.state, "db", None)
+        client_ip = request.client.host if request.client else "unknown"
+        check_rate_limit(
+            db_mgr,
+            bucket_key=f"login:ip:{client_ip}",
+            max_attempts=20,
+            window_seconds=300,
+            lockout_seconds=300,
+            fallback_store=app.state._rate_limit_fallback,
+        )
+        check_rate_limit(
+            db_mgr,
+            bucket_key=f"login:user:{username.strip().lower()}",
+            max_attempts=8,
+            window_seconds=300,
+            lockout_seconds=300,
+            fallback_store=app.state._rate_limit_fallback,
+        )
+
+        is_prod = bool(cfg is not None and getattr(cfg, "is_production", False))
+        allow_local = True if cfg is None else bool(getattr(cfg, "enable_local_login", False))
+        allow_break_glass = bool(cfg is not None and getattr(cfg, "enable_break_glass_login", False))
+
+        if is_prod and not allow_local and not allow_break_glass:
+            raise HTTPException(
+                status_code=403,
+                detail="Local password login is disabled in production; use Hospital SSO.",
+            )
+
+        try:
+            result = service.login(username=username, password=password)
+        except ApplicationPlatformError as exc:
+            record_security_audit(
+                db_mgr,
+                stream_key="security:auth",
+                kind="login_failed",
+                payload={"username": username, "ip": client_ip},
+            )
+            raise HTTPException(status_code=401, detail=str(exc))
+
+        sess = getattr(result, "session", None)
+        uid = getattr(sess, "user_id", "") if sess else ""
+        sid = getattr(sess, "session_id", "") if sess else ""
+        auth_method = "local"
+
+        if is_prod and not allow_local and allow_break_glass:
+            u_rec = service.backend.auth.users.get(uid)
+            is_bg = bool(u_rec and (u_rec.metadata or {}).get("break_glass") is True)
+            if not is_bg:
+                service.revoke_session(session_id=sid)
+                record_security_audit(
+                    db_mgr,
+                    stream_key=f"security:user:{uid}",
+                    kind="login_rejected_policy",
+                    payload={"username": username, "reason": "non_break_glass_in_prod"},
+                    actor_user_id=uid,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="Local password login is restricted to break-glass accounts in production.",
+                )
+            auth_method = "break_glass"
+            record_security_audit(
+                db_mgr,
+                stream_key=f"security:user:{uid}",
+                kind="break_glass_authentication",
+                payload={"username": username, "session_id": sid, "ip": client_ip},
+                actor_user_id=uid,
+            )
+
+        csrf_token = secrets.token_urlsafe(32)
+        csrf_hash = hash_csrf_token(csrf_token)
+        ttl = int(getattr(cfg, "session_ttl_seconds", 28800)) if cfg is not None else 28800
+        secure = bool(getattr(cfg, "cookie_secure", True)) if cfg is not None else False
+
+        if db_mgr is not None and sid:
+            from backend.application_backend.auth.tokens import token_fingerprint
+            from backend.persistence_platform.db.base import utc_now
+            from backend.persistence_platform.db.repositories import AuthSessionSqlRepository
+            from backend.persistence_platform.db.session import session_scope
+
+            tok_val = result.token if hasattr(result, "token") else str(result)
+            ver_obj = getattr(sess, "version", None)
+            ver_str = ver_obj.version if hasattr(ver_obj, "version") else (str(ver_obj) if ver_obj else "1.0.0")
+            with session_scope(db_mgr) as db_sess:
+                AuthSessionSqlRepository(db_sess).put(
+                    session_id=sid,
+                    user_id=uid,
+                    token_fingerprint=token_fingerprint(tok_val),
+                    status="active",
+                    version=ver_str,
+                    lineage_id=getattr(sess, "lineage_id", None),
+                    audit_head=getattr(sess, "audit_head", None),
+                    expires_at=utc_now() + timedelta(seconds=ttl),
+                    auth_method=auth_method,
+                    csrf_token_hash=csrf_hash,
+                )
+        else:
+            if not hasattr(service, "_ephemeral_csrf_hashes"):
+                service._ephemeral_csrf_hashes = {}
+            service._ephemeral_csrf_hashes[sid] = csrf_hash
+
+        from .routers.auth_sso import _set_bff_cookies
+        tok_val = result.token if hasattr(result, "token") else str(result)
+        _set_bff_cookies(response, token=tok_val, csrf_token=csrf_token, secure=secure, max_age=ttl)
+        record_security_audit(
+            db_mgr,
+            stream_key=f"auth_session:{sid}",
+            kind="login_succeeded",
+            payload={"session_id": sid, "auth_method": auth_method, "ip": client_ip},
+            actor_user_id=uid,
+            actor_label=username,
+        )
+        return result
+
     # --- auth ----------------------------------------------------------------
     @app.post(f"/{API_V1}/auth/register", status_code=201)
-    def register(body: RegisterBody, svc: ApplicationPlatformService = Depends(hub)):
+    def register(body: RegisterBody, request: Request, svc: ApplicationPlatformService = Depends(hub)):
+        _enforce_register_policy(request, body.roles)
         resp = svc.register(username=body.username, password=body.password, roles=body.roles)
         if not resp.ok:
             raise HTTPException(status_code=400, detail=resp.body)
         return resp.body
 
     @app.post(f"/{API_V1}/auth/login")
-    def login(body: LoginBody, svc: ApplicationPlatformService = Depends(hub)):
-        try:
-            result = svc.login(username=body.username, password=body.password)
-        except ApplicationPlatformError as exc:
-            raise HTTPException(status_code=401, detail=str(exc))
-        # login() returns a namespace with .token and .session (or a raw str for compat).
+    def login(body: LoginBody, request: Request, response: Response):
+        result = _perform_local_login(request, body.username, body.password, response)
         token = result.token if hasattr(result, "token") else result
         return {"token": token, "token_type": "bearer"}
 
@@ -187,11 +337,9 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
                     "role": "viewer", "status": "active"}
 
     @app.post("/api/v1/auth/login")
-    def api_login(body: ApiLoginBody, svc: ApplicationPlatformService = Depends(hub)):
-        try:
-            result = svc.login(username=body.username, password=body.password)
-        except ApplicationPlatformError as exc:
-            raise HTTPException(status_code=401, detail=str(exc))
+    def api_login(body: ApiLoginBody, request: Request, response: Response,
+                  svc: ApplicationPlatformService = Depends(hub)):
+        result = _perform_local_login(request, body.username, body.password, response)
         token = result.token if hasattr(result, "token") else result
         sess = getattr(result, "session", None)
         uid = getattr(sess, "user_id", "") if sess else ""
@@ -206,12 +354,28 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
                 "session_id": sid}
 
     @app.post("/api/v1/users/register", status_code=201)
-    def api_register(body: ApiRegisterBody, svc: ApplicationPlatformService = Depends(hub)):
+    def api_register(body: ApiRegisterBody, request: Request, svc: ApplicationPlatformService = Depends(hub)):
         mapped = _ROLE_ALIASES.get(body.role.lower(), "viewer")
+        _enforce_register_policy(request, [mapped])
         try:
             rec = svc.backend.auth.register(
                 username=body.email, password=body.password, roles=[mapped],
                 metadata={"name": body.name, "institution": body.institution})
+            if getattr(svc, "_pg", None) is not None:
+                cred = svc.backend.auth.credentials.get(rec.user_id)
+                svc._pg.persist_user(
+                    user_id=rec.user_id,
+                    username=rec.username,
+                    roles=[r.value for r in rec.roles],
+                    status=rec.status.value,
+                    version=rec.version.version,
+                    salt_hex=cred.salt_hex if cred else None,
+                    hash_hex=cred.hash_hex if cred else None,
+                    iterations=cred.iterations if cred else None,
+                    metadata=rec.metadata,
+                    lineage_id=rec.lineage_id,
+                    audit_head=rec.audit_head,
+                )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc))
         roles = sorted(r.value for r in rec.roles)
@@ -259,8 +423,38 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
                 "prediction": outcome.prediction_result.to_dict(),
                 "readiness": outcome.readiness.to_dict()}
 
+    def _authorize_analysis(request: Request, ctx: AuthContext, analysis_id: str) -> None:
+        db_mgr = getattr(request.app.state, "db", None)
+        if db_mgr is None:
+            return
+        from backend.persistence_platform.db.models.analysis import AnalysisJob, AnalysisResult
+        from backend.persistence_platform.db.models.clinical import ClinicalStudy
+        from backend.persistence_platform.db.session import session_scope
+
+        with session_scope(db_mgr) as db_sess:
+            res = db_sess.get(AnalysisResult, analysis_id)
+            if res is None:
+                return
+            job = db_sess.get(AnalysisJob, res.job_id)
+            study_id = job.study_id if job is not None else None
+            study_row = db_sess.get(ClinicalStudy, study_id) if study_id else None
+            org_id = study_row.organization_id if study_row is not None else None
+        check_study_access(
+            db_mgr,
+            caller=ctx,
+            study_id=study_id,
+            resource_org_id=org_id,
+            required_action="read",
+        )
+
     @app.get(f"/{API_V1}/analyses/{{analysis_id}}/prediction")
-    def get_prediction(analysis_id: str, svc: ApplicationPlatformService = Depends(hub)):
+    def get_prediction(
+        analysis_id: str,
+        request: Request,
+        ctx: AuthContext = Depends(require_auth),
+        svc: ApplicationPlatformService = Depends(hub),
+    ):
+        _authorize_analysis(request, ctx, analysis_id)
         try:
             outcome = svc.get_analysis(analysis_id)
         except KeyError:
@@ -269,8 +463,15 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
                 "evidence": outcome.prediction_result.evidence}
 
     @app.get(f"/{API_V1}/analyses/{{analysis_id}}/reports")
-    def get_reports(analysis_id: str, type: str = "analysis", format: str = "json",
-                    svc: ApplicationPlatformService = Depends(hub)):
+    def get_reports(
+        analysis_id: str,
+        request: Request,
+        type: str = "analysis",
+        format: str = "json",
+        ctx: AuthContext = Depends(require_auth),
+        svc: ApplicationPlatformService = Depends(hub),
+    ):
+        _authorize_analysis(request, ctx, analysis_id)
         try:
             payloads = svc.reports_for(analysis_id)
         except KeyError:
@@ -293,8 +494,11 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
         raise HTTPException(status_code=400, detail=f"unsupported format {format!r}")
 
     @app.get(f"/{API_V1}/readiness")
-    def readiness(analysis_id: Optional[str] = None,
-                  svc: ApplicationPlatformService = Depends(hub)):
+    def readiness(
+        analysis_id: Optional[str] = None,
+        _ctx: AuthContext = Depends(require_auth),
+        svc: ApplicationPlatformService = Depends(hub),
+    ):
         if analysis_id is None:
             ids = list(svc._analyses)
             if not ids:
@@ -305,18 +509,41 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
 
     # --- DBE4-F: retrieval workflows (served from persisted/recovered state) ---
     @app.get(f"/{API_V1}/uploads/{{upload_id}}")
-    def get_upload(upload_id: str, svc: ApplicationPlatformService = Depends(hub)):
+    def get_upload(
+        upload_id: str,
+        request: Request,
+        ctx: AuthContext = Depends(require_auth),
+        svc: ApplicationPlatformService = Depends(hub),
+    ):
+        db_mgr = getattr(request.app.state, "db", None)
+        if db_mgr is not None:
+            from backend.persistence_platform.db.models.eeg_storage import EEGUpload
+            from backend.persistence_platform.db.session import session_scope
+
+            with session_scope(db_mgr) as db_sess:
+                up_row = db_sess.get(EEGUpload, upload_id)
+                if up_row is not None and up_row.organization_id != ctx.organization_id:
+                    raise AuthorizationError("Access denied across organization boundary.")
         try:
             return svc.get_upload(upload_id).to_dict()
         except KeyError:
             raise HTTPException(status_code=404, detail=f"upload {upload_id} not found")
 
     @app.get(f"/{API_V1}/analyses")
-    def list_analyses(svc: ApplicationPlatformService = Depends(hub)):
+    def list_analyses(
+        ctx: AuthContext = Depends(require_auth),
+        svc: ApplicationPlatformService = Depends(hub),
+    ):
         return {"analyses": svc.list_analyses(), "uploads": svc.list_uploads()}
 
     @app.get(f"/{API_V1}/analyses/{{analysis_id}}")
-    def get_analysis(analysis_id: str, svc: ApplicationPlatformService = Depends(hub)):
+    def get_analysis(
+        analysis_id: str,
+        request: Request,
+        ctx: AuthContext = Depends(require_auth),
+        svc: ApplicationPlatformService = Depends(hub),
+    ):
+        _authorize_analysis(request, ctx, analysis_id)
         try:
             outcome = svc.get_analysis(analysis_id)
         except KeyError:
@@ -324,7 +551,10 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
         return outcome.to_dict()
 
     @app.get(f"/{API_V1}/persistence")
-    def persistence_status(svc: ApplicationPlatformService = Depends(hub)):
+    def persistence_status(
+        _ctx: AuthContext = Depends(require_roles("admin")),
+        svc: ApplicationPlatformService = Depends(hub),
+    ):
         rep = svc.recovery_report
         mrec = svc.model_recovery_report
         return {"persistence_enabled": svc.persistence_enabled,
@@ -332,8 +562,10 @@ def create_app(service: ApplicationPlatformService) -> FastAPI:
                 "model_recovery": mrec.to_dict() if mrec else None,
                 "n_analyses": len(svc.list_analyses())}
 
-    # --- Phase 2: Mount unified routers under /api/v1 prefix ---
+    # --- Phase 2 + Phase 4: Mount unified routers ---
     from .routers import calibration_router, clinical_router, inference_router, session_router
+    from .routers.auth_sso import router as auth_sso_router
+    app.include_router(auth_sso_router)
     app.include_router(calibration_router, prefix="/api/v1")
     app.include_router(clinical_router, prefix="/api/v1")
     app.include_router(inference_router, prefix="/api/v1")

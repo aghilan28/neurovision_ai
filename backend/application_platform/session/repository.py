@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 from backend.persistence_platform import StorageEngine
+from backend.persistence_platform.db import DatabaseManager, session_scope
+from backend.persistence_platform.db.repositories import WizardSessionSqlRepository
 
 _SESSION_NS = "app.sessions"
 
@@ -61,15 +63,44 @@ class UserSession:
 
 
 class UserSessionRepository:
-    """Session repository backed by StorageEngine in namespace app.sessions."""
+    """Session repository backed by PostgreSQL (authoritative) or StorageEngine (ephemeral/legacy)."""
 
-    def __init__(self, persistence_root: str) -> None:
-        self.root = os.path.abspath(persistence_root)
-        self.engine = StorageEngine(self.root)
+    def __init__(
+        self,
+        persistence_root: Optional[str] = None,
+        *,
+        db_manager: Optional[DatabaseManager] = None,
+    ) -> None:
+        self.db_manager = db_manager
+        if db_manager is None:
+            self.root = os.path.abspath(persistence_root or "data/sessions")
+            self.engine: Optional[StorageEngine] = StorageEngine(self.root)
+        else:
+            self.root = ""
+            self.engine = None
 
     def get_session(self, owner_id: str) -> Optional[UserSession]:
         """Retrieve the active session for owner_id, or None if absent/corrupted."""
-        if not owner_id or not self.engine.exists(_SESSION_NS, owner_id):
+        if not owner_id:
+            return None
+        if self.db_manager is not None:
+            with session_scope(self.db_manager) as db_sess:
+                row = WizardSessionSqlRepository(db_sess).get(owner_id)
+                if row is None:
+                    return None
+                return UserSession(
+                    session_id=row.session_id,
+                    owner_id=row.owner_id,
+                    created_at=row.created_at.timestamp(),
+                    updated_at=row.updated_at.timestamp(),
+                    analysis_id=row.last_analysis_id,
+                    filename=row.filename,
+                    is_calibrated=row.is_calibrated,
+                    include_in_report=row.include_in_report,
+                    telemetry=row.telemetry_json,
+                    last_prediction=row.last_prediction_json,
+                )
+        if self.engine is None or not self.engine.exists(_SESSION_NS, owner_id):
             return None
         try:
             payload = self.engine.get(_SESSION_NS, owner_id)
@@ -82,14 +113,31 @@ class UserSessionRepository:
     def save_session(self, session: UserSession) -> None:
         """Persist or update a user session atomically for its owner."""
         session.updated_at = time.time()
+        if self.db_manager is not None:
+            with session_scope(self.db_manager) as db_sess:
+                WizardSessionSqlRepository(db_sess).save(
+                    owner_id=session.owner_id,
+                    session_id=session.session_id,
+                    analysis_id=session.analysis_id,
+                    filename=session.filename,
+                    is_calibrated=session.is_calibrated,
+                    include_in_report=session.include_in_report,
+                    telemetry=session.telemetry,
+                    last_prediction=session.last_prediction,
+                )
+            return
+        assert self.engine is not None
         self.engine.put(_SESSION_NS, session.owner_id, session.to_dict())
 
     def clear_session(self, owner_id: str) -> bool:
         """Clear the session record for owner_id."""
-        if not owner_id or not self.engine.exists(_SESSION_NS, owner_id):
+        if not owner_id:
             return False
-        # Overwrite with empty state or remove key if engine supported delete
-        # StorageEngine stores files at <root>/<ns>/<key>.json
+        if self.db_manager is not None:
+            with session_scope(self.db_manager) as db_sess:
+                return WizardSessionSqlRepository(db_sess).clear(owner_id)
+        if self.engine is None or not self.engine.exists(_SESSION_NS, owner_id):
+            return False
         path = os.path.join(self.root, _SESSION_NS, f"{owner_id}.json")
         if os.path.exists(path):
             try:

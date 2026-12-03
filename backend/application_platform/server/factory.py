@@ -57,14 +57,47 @@ class StartupReport:
                 "findings": list(self.findings)}
 
 
+def _build_persistence_backends(config: ServerConfig):
+    """Build optional PostgreSQL DatabaseManager + durable EEG blob store from config/env."""
+    import os
+    from backend.persistence_platform.blob_storage import create_eeg_blob_store, resolve_eeg_storage_dir
+    from backend.persistence_platform.db import DatabaseManager, load_database_config
+
+    db_env = "testing" if os.environ.get("NV_ENV", "").strip().lower() == "testing" else config.environment.value
+    url_var = "NV_TEST_DATABASE_URL" if db_env == "testing" else "NV_DATABASE_URL"
+    has_db_url = bool(os.environ.get(url_var, "").strip())
+
+    db_manager = None
+    blob_store = None
+    if has_db_url:
+        db_cfg = load_database_config(environment=db_env)
+        db_manager = DatabaseManager(db_cfg)
+        blob_root = resolve_eeg_storage_dir(config.eeg_storage_dir, workspace_dir=config.workspace_dir)
+        if blob_root:
+            blob_store = create_eeg_blob_store(blob_root)
+    elif config.require_database:
+        raise RuntimeError(
+            f"Database required (NV_REQUIRE_DATABASE=1) but {url_var} is not configured."
+        )
+    elif config.eeg_storage_dir:
+        blob_store = create_eeg_blob_store(config.eeg_storage_dir)
+
+    return db_manager, blob_store
+
+
 def build_service(config: Optional[ServerConfig] = None) -> ApplicationPlatformService:
     """Construct the real production application service from a validated config."""
     config = config or load_config()
+    db_manager, blob_store = _build_persistence_backends(config)
     kwargs: dict = {}
     if config.workspace_dir:
         kwargs["workspace_dir"] = config.workspace_dir
     if config.analysis_seconds is not None:
         kwargs["analysis_seconds"] = config.analysis_seconds
+    if db_manager is not None:
+        kwargs["db_manager"] = db_manager
+    if blob_store is not None:
+        kwargs["blob_store"] = blob_store
     return ApplicationPlatformService(**kwargs)
 
 
@@ -147,12 +180,14 @@ def build_application(config: Optional[ServerConfig] = None):
     """
     config = config or load_config()
     service = build_service(config)
-    app = create_app(service)
+    app = create_app(service, config=config)
     mount_landing_page(app)
 
     # Attach config + service to app state (operators/tests can introspect without globals).
     app.state.service = service
     app.state.config = config
+    app.state.db = getattr(service, "_db", None)
+    app.state.blob_store = getattr(service, "_blob_store", None)
     app.state.startup_report = None
     app.state.model_recovery_report = None  # MP-3: set by the lifespan model-recovery step
 
@@ -161,6 +196,13 @@ def build_application(config: Optional[ServerConfig] = None):
         # --- startup (DBE1-F + MP1-D + MP3-D): validate, then run the single authoritative
         # model-recovery step (reuses MP-1 provisioning + DBE-4 durable identity) so a fresh
         # deploy is usable AND a restart recovers the model automatically. ---
+        if _app.state.blob_store is not None:
+            _app.state.blob_store.cleanup_orphan_parts()
+        if config.require_database:
+            from .config import validate_production_security
+            validate_production_security(config)
+        if config.require_database and (_app.state.db is None or not _app.state.db.health_ok()):
+            raise RuntimeError("NeuroVision startup aborted: required PostgreSQL database is unavailable.")
         provision = bool(getattr(config, "provision_model", True))
         report, recovery = _provision_startup_model(service, provision=provision)
         _app.state.startup_report = report
@@ -186,26 +228,37 @@ def build_application(config: Optional[ServerConfig] = None):
 
     @app.get("/readyz")
     def readyz():
-        # MP1-E + MP3-G: ready is TRUE only when startup validated AND a usable model is
-        # available AND (model identity is continuous across any restart) AND (persistence, if
-        # configured, is healthy). ``model_prepared`` is keyed on the AUTHORITATIVE usable-model
-        # signal (backend.model_context), not the lighter _model_info snapshot — closing the
-        # latent false positive where a restored snapshot could report ready with no usable model.
+        # MP1-E + MP3-G + Phase 3: ready is TRUE only when startup validated AND a usable model
+        # is available AND persistence (PostgreSQL + durable blob store when configured) is healthy.
         from .. import lifecycle
 
         rep = getattr(app.state, "startup_report", None)
         recovery = getattr(app.state, "model_recovery_report", None)
         startup_ok = bool(rep and rep.ok)
         model_prepared = lifecycle.model_available(service)
+        db_mgr = getattr(app.state, "db", None)
+        blob_st = getattr(app.state, "blob_store", None)
+        db_ok = db_mgr.health_ok() if db_mgr is not None else None
+        blob_ok = blob_st.health_ok() if blob_st is not None else None
+
         if recovery is not None:
             ready, _reasons = lifecycle.assess_recovery_readiness(
                 startup_ok=startup_ok, recovery=recovery)
         else:
             ready = bool(startup_ok and model_prepared)
+        if db_ok is False or blob_ok is False:
+            ready = False
+        persistence_ok = (
+            bool(db_ok and (blob_ok is not False))
+            if db_mgr is not None
+            else (bool(recovery.persistence_ok) if recovery else None)
+        )
         return {"status": "ready" if ready else "starting", "ready": ready,
                 "api_version": API_V1, "model_prepared": model_prepared,
                 "model_recovered": bool(recovery and recovery.recovered),
-                "persistence_ok": (bool(recovery.persistence_ok) if recovery else None)}
+                "persistence_ok": persistence_ok,
+                "database_ok": db_ok,
+                "blob_storage_ok": blob_ok}
 
     # Attach UI routes at the END to avoid shadowing system routes like /health or /readyz.
     # Uses dynamic import to satisfy the strict architectural boundary check (NR-8).
@@ -262,7 +315,7 @@ def build_application(config: Optional[ServerConfig] = None):
 
 
 def _shutdown(service: ApplicationPlatformService) -> dict:
-    """Graceful, idempotent shutdown: release in-memory references; never raises (DBE1-G)."""
+    """Graceful, idempotent shutdown: release in-memory references and dispose DB engine."""
     report = {"shutdown": True, "cleaned": [], "errors": []}
     for attr in ("_analyses", "_uploads", "_reports"):
         try:
@@ -272,6 +325,13 @@ def _shutdown(service: ApplicationPlatformService) -> dict:
                 report["cleaned"].append(attr)
         except Exception as exc:  # noqa: BLE001
             report["errors"].append(f"{attr}: {exc}")
+    db_mgr = getattr(service, "_db", None)
+    if db_mgr is not None:
+        try:
+            db_mgr.dispose()
+            report["cleaned"].append("db_engine")
+        except Exception as exc:  # noqa: BLE001
+            report["errors"].append(f"db_engine: {exc}")
     return report
 
 

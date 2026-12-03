@@ -58,8 +58,21 @@ def _cmd_validate(args) -> int:
 
 
 def _cmd_backup(args) -> int:
+    import os
     from .config import ConfigLoader
     from .backups import BackupManager, build_backup_report
+
+    url_var = "NV_TEST_DATABASE_URL" if args.environment == "testing" else "NV_DATABASE_URL"
+    if os.environ.get(url_var, "").strip():
+        from backend.persistence_platform.blob_storage import resolve_eeg_storage_dir
+        from backend.persistence_platform.db import load_database_config
+        from .backups.pg_backup import PostgresBackupManager
+
+        db_cfg = load_database_config(environment=args.environment)
+        eeg_dir = resolve_eeg_storage_dir(workspace_dir=os.environ.get("NV_WORKSPACE_DIR"))
+        manifest = PostgresBackupManager().backup(args.dest, db_config=db_cfg, eeg_storage_dir=eeg_dir)
+        return _emit({"command": "backup", **build_backup_report(manifest)}, True)
+
     from backend.application_backend import ApplicationBackendService, DeterministicEntropy
     svc = ApplicationBackendService(entropy=DeterministicEntropy("cli-backup"))
     cfg = ConfigLoader().load(args.environment)
@@ -68,6 +81,16 @@ def _cmd_backup(args) -> int:
 
 
 def _cmd_restore(args) -> int:
+    import os
+    if os.environ.get("NV_TEST_DATABASE_URL", "").strip() or os.environ.get("NV_DATABASE_URL", "").strip():
+        from backend.persistence_platform.db import load_database_config
+        from .recovery.pg_restore import PostgresRestoreManager
+
+        env_name = "testing" if os.environ.get("NV_TEST_DATABASE_URL", "").strip() else None
+        target_cfg = load_database_config(environment=env_name)
+        res = PostgresRestoreManager().restore_and_verify(args.dest, target_db_config=target_cfg)
+        return _emit({"command": "restore", **res.to_dict()}, res.ok)
+
     from .recovery import RestoreManager, build_recovery_report
     result = RestoreManager().restore(args.dest)
     return _emit({"command": "restore", **build_recovery_report(result)}, result.ok)

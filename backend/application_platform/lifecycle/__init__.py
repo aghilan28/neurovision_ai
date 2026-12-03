@@ -167,7 +167,8 @@ def recover_model(service, *, provision: bool = True, force: bool = False,
     """
     findings: list[str] = []
     store = getattr(service, "_state_store", None)
-    persistence_available = store is not None
+    pg_coord = getattr(service, "_pg", None)
+    persistence_available = store is not None or pg_coord is not None
 
     # 1. Durable prior identity (the thing that genuinely survives a restart).
     prior = None
@@ -202,7 +203,9 @@ def recover_model(service, *, provision: bool = True, force: bool = False,
     # 4. Re-persist the durable identity + probe persistence health (honest readiness input).
     identity_persisted = False
     persistence_ok = True
-    if persistence_available:
+    if pg_coord is not None:
+        persistence_ok = pg_coord.health_ok()
+    elif store is not None:
         persistence_ok = store.health_ok()
         if available and current_id:
             try:

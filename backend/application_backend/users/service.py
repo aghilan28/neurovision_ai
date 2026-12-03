@@ -129,6 +129,80 @@ class UserService:
     def deactivate_user(self, user_id: str, *, created_at: str = DETERMINISTIC_EPOCH) -> UserRecord:
         return self.set_status(user_id, UserStatus.DEACTIVATED, created_at=created_at)
 
+    def restore_persisted_user(
+        self,
+        *,
+        user_id: str,
+        username: str,
+        roles,
+        status: str = "active",
+        metadata: Optional[dict] = None,
+        version: str = "1.0.0",
+        lineage_id: Optional[str] = None,
+        audit_head: Optional[str] = None,
+        owner: str = "application-ops",
+        created_at: str = DETERMINISTIC_EPOCH,
+    ) -> UserRecord:
+        """Restore or refresh a UserRecord from authoritative persistence without minting a new ID."""
+        role_tuple = self._coerce_roles(roles)
+        status_enum = status if isinstance(status, UserStatus) else UserStatus(status)
+        existing = self._users_by_id.get(user_id)
+        if existing is not None:
+            identity = existing.identity
+            owner_val = existing.owner or owner
+            resolved_lineage = lineage_id or existing.lineage_id
+            resolved_audit_head = audit_head or existing.audit_head
+        else:
+            identity = UserIdentity(user_id=user_id, username=username, identity_version="1.0.0")
+            owner_val = owner
+            resolved_lineage = lineage_id
+            resolved_audit_head = audit_head
+        if user_id not in self._audit_logs:
+            self._audit_logs[user_id] = make_backend_audit_log()
+        log = self._audit_logs[user_id]
+        if not resolved_lineage:
+            resolved_lineage = self.lineage.record(
+                make_user_lineage(user_id, username=username, created_at=created_at)
+            ).lineage_id
+        if not resolved_audit_head:
+            resolved_audit_head = log.head
+        meta_dict = dict(metadata or {})
+        ver_str = str(version or "1.0.0")
+        prev_ver: Optional[str] = None
+        reg_key = (user_id, ver_str)
+        if reg_key in self.registry._version_sigs:
+            candidate_sig = BackendRegistryRecord(
+                entity_kind=EntityKind.USER,
+                entity_id=user_id,
+                status=status_enum.value,
+                version=ver_str,
+                owner=owner_val,
+                creation_date=created_at,
+                audit_state=resolved_audit_head or "",
+                lineage_id=resolved_lineage or "",
+                user_id=user_id,
+                dependencies=(),
+            ).content_signature()
+            if self.registry._version_sigs[reg_key] != candidate_sig:
+                state_sig = UserRecord.state_signature_of(
+                    identity=identity, roles=role_tuple, status=status_enum, metadata=meta_dict
+                )
+                prev_ver = ver_str
+                ver_str = BackendVersion.compute(state_sig, prev_ver)
+        record = UserRecord(
+            identity=identity,
+            roles=role_tuple,
+            status=status_enum,
+            metadata=meta_dict,
+            version=BackendVersion(version=ver_str, previous=prev_ver, reason="db_sync"),
+            owner=owner_val,
+            created_at=created_at,
+            lineage_id=resolved_lineage,
+            audit_head=resolved_audit_head,
+        )
+        self._store(record, allow_update=True)
+        return record
+
     # --- internals ------------------------------------------------------------
     def _coerce_roles(self, roles) -> tuple[UserRole, ...]:
         out = []

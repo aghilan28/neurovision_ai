@@ -31,24 +31,22 @@ python -m operations.cli ready  --environment production
 python -m operations.cli health --environment production
 ```
 
-## 4. Backup
+## 4. Backup (PostgreSQL + Durable EEG Blobs)
 
 ```bash
 python -m operations.cli backup --dest /var/lib/neurovision/backups/$(date +%s) \
     --environment production
 ```
 
-A backup writes a checksummed `manifest.json` + the registry/config (redacted) +
-content-addressed artifacts.
+When `NV_DATABASE_URL` is configured, this writes a custom-format `pg_dump` (`neurovision.dump`, using ephemeral `PGPASSFILE` so passwords never appear in CLI arguments), copies `NV_EEG_STORAGE_DIR/blobs`, and records a SHA-256 `manifest.json`.
 
-## 5. Restore & verify recovery
+## 5. Restore & Verify Recovery (Isolated Target DB)
 
 ```bash
-python -m operations.cli restore --dest /var/lib/neurovision/backups/<id>
+NV_ENV=testing NV_TEST_DATABASE_URL=... python -m operations.cli restore --dest /var/lib/neurovision/backups/<id>
 ```
 
-Restore re-hashes every component against the manifest and fails closed on any mismatch
-(tamper detection), reloads the registry, and asserts it is orphan-free and secret-free.
+Restore verifies every component and EEG blob SHA-256 against `manifest.json`, runs `pg_restore` into an isolated target database (refusing `neurovision_dev`), checks `alembic_version`, validates FK integrity, verifies `audit_events` hash chains, verifies `lineage_nodes` DAG reachability, and reconciles every `eeg_blobs` row against restored files on disk.
 
 ## 6. CI / release gate
 

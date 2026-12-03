@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from ...service import ApplicationPlatformService
-from ...session.repository import UserSessionRepository
+from ..dependencies import get_service
 from .session import get_session_repo, resolve_owner
 
 logger = logging.getLogger("nv.api.clinical")
@@ -130,18 +130,43 @@ def _format_clinical_report(analysis_id: str, outcome: Any, reports_bundle: Dict
     }
 
 
-def get_service(request: Request) -> ApplicationPlatformService:
-    return getattr(request.app.state, "service", None)
-
-
 @router.get("/analysis/{analysis_id}", response_class=JSONResponse)
 @router.get("/api/v1/analysis/{analysis_id}", response_class=JSONResponse, include_in_schema=False)
-async def get_clinical_analysis_report(
+def get_clinical_analysis_report(
     analysis_id: str,
     request: Request,
     svc: ApplicationPlatformService = Depends(get_service),
 ):
-    """Retrieve the unified per-patient clinical report for analysis_id."""
+    """Retrieve the unified per-patient clinical report for analysis_id (requires auth + org/study access)."""
+    from ...security.authorization import check_study_access
+    from ..dependencies import get_current_auth_context
+
+    ctx = get_current_auth_context(request)
+    db_mgr = getattr(request.app.state, "db", None)
+    if db_mgr is not None:
+        from backend.persistence_platform.db.models.analysis import AnalysisJob, AnalysisResult
+        from backend.persistence_platform.db.models.clinical import ClinicalStudy
+        from backend.persistence_platform.db.session import session_scope
+
+        with session_scope(db_mgr) as db_sess:
+            res = db_sess.get(AnalysisResult, analysis_id)
+            if res is not None:
+                job = db_sess.get(AnalysisJob, res.job_id)
+                study_id = job.study_id if job is not None else None
+                study_row = db_sess.get(ClinicalStudy, study_id) if study_id else None
+                org_id = study_row.organization_id if study_row is not None else None
+            else:
+                org_id = None
+                study_id = None
+        if study_id is not None or org_id is not None:
+            check_study_access(
+                db_mgr,
+                caller=ctx,
+                study_id=study_id,
+                resource_org_id=org_id,
+                required_action="read",
+            )
+
     # 1. First check if it is an authoritative completed analysis in Track-3
     try:
         outcome = svc.get_analysis(analysis_id)
@@ -152,8 +177,8 @@ async def get_clinical_analysis_report(
         pass
 
     # 2. Check active user session
-    owner, _ = resolve_owner(request, svc=svc)
-    repo = get_session_repo(svc)
+    owner = f"user_{ctx.user_id}"
+    repo = get_session_repo(svc, request)
     sess = repo.get_session(owner)
     if sess and sess.is_calibrated and (sess.analysis_id == analysis_id or analysis_id in ("current", "live")):
         if sess.last_prediction:

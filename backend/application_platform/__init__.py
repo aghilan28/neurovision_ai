@@ -53,11 +53,11 @@ from .schemas import ENTITY_CONTRACTS, validate_entity
 from .service import AnalysisOutcome, ApplicationPlatformError, ApplicationPlatformService
 
 
-def create_app(service: "ApplicationPlatformService"):
+def create_app(service: "ApplicationPlatformService", *, config=None):
     """Build the FastAPI app around a hub (imported lazily so FastAPI is optional)."""
     from .api import create_app as _create_app
 
-    return _create_app(service)
+    return _create_app(service, config=config)
 
 
 def provision_model(service, **kwargs):

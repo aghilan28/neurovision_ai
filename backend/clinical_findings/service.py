@@ -41,7 +41,8 @@ class FindingService:
     """Stateful service: registry, shared lineage tracker, per-finding audit logs, interpretation store."""
 
     def __init__(self, lineage_tracker: Optional[LineageTracker] = None,
-                 registry: Optional[FindingRegistry] = None):
+                 registry: Optional[FindingRegistry] = None,
+                 db_manager: object = None):
         self.registry = registry or FindingRegistry()
         self.lineage = lineage_tracker or LineageTracker()
         self.lifecycle = FindingLifecycle()
@@ -50,6 +51,8 @@ class FindingService:
         self.validator = FindingValidator()
         self._audit_logs: dict[str, object] = {}
         self._interpretations: dict[str, object] = {}  # interpretation_id -> FindingInterpretation
+        self.db_manager = db_manager
+        self._persisted_audit_seqs: dict[str, int] = {}
 
     def audit_log_for(self, finding_id: str):
         return self._audit_logs[finding_id]
@@ -63,7 +66,18 @@ class FindingService:
                         review_lineage_id: Optional[str] = None,
                         inference_lineage_id: Optional[str] = None,
                         metadata: Optional[FindingMetadata] = None, finding_key: Optional[str] = None,
-                        owner: str = "clinical-ops", created_at: str = DETERMINISTIC_EPOCH) -> Finding:
+                        owner: str = "clinical-ops", created_at: str = DETERMINISTIC_EPOCH,
+                        caller: Optional[object] = None) -> Finding:
+        if caller is not None:
+            from backend.application_platform.security.authorization import check_study_access
+            check_study_access(
+                self.db_manager,
+                caller=caller,
+                study_id=study_id,
+                case_id=case_id,
+                required_action="finding_write",
+            )
+            owner = getattr(caller, "user_id", owner)
         if not evidence_specs:
             raise ValueError("a finding must never be created without evidence (>= 1 required)")
         fid = mint_finding(review_id, finding_key or record.observation)
@@ -240,3 +254,161 @@ class FindingService:
             owner=finding.owner, evidence_ids=finding.evidence_ids,
             interpretation_ids=finding.interpretation_ids, lineage_id=finding.lineage_id,
             audit_state=finding.audit_head, finding_registry_version=FINDING_REGISTRY_VERSION))
+        if self.db_manager is not None:
+            self._persist_finding_to_db(finding)
+
+    def _persist_finding_to_db(self, finding: Finding) -> None:
+        from backend.persistence_platform.db.session import session_scope
+        from backend.persistence_platform.db.models.clinical_review import (
+            ClinicalFinding as ClinicalFindingORM,
+            FindingEvidenceRecord as FindingEvidenceORM,
+            FindingInterpretationRecord as FindingInterpORM,
+        )
+        from backend.persistence_platform.db.repositories import (
+            AuditSqlRepository, ClinicalReviewSqlRepository, LineageSqlRepository,
+        )
+
+        with session_scope(self.db_manager) as session:
+            repo = ClinicalReviewSqlRepository(session)
+            existing = session.get(ClinicalFindingORM, finding.finding_id)
+            if existing is None:
+                repo.create_finding_with_evidence(
+                    finding_id=finding.finding_id,
+                    review_id=finding.review_id,
+                    case_id=finding.case_id,
+                    study_id=finding.study_id,
+                    observation=finding.record.observation,
+                    category=finding.record.category,
+                    region=finding.record.region,
+                    notes=finding.record.notes,
+                    status=finding.status.value,
+                    version=finding.version.version,
+                    lineage_id=finding.lineage_id,
+                    audit_head=finding.audit_head,
+                    evidence_items=[
+                        {
+                            "evidence_id": e.evidence_id,
+                            "evidence_type": e.evidence_type,
+                            "evidence_source": e.evidence_source,
+                            "evidence_version": e.evidence_version,
+                            "evidence_confidence": e.evidence_confidence,
+                            "lineage_id": e.lineage_id,
+                            "signature": e.signature(),
+                        }
+                        for e in finding.evidence
+                    ],
+                )
+            else:
+                existing.status = finding.status.value
+                existing.version = finding.version.version
+                existing.lineage_id = finding.lineage_id or existing.lineage_id
+                existing.audit_head = finding.audit_head or existing.audit_head
+                for e in finding.evidence:
+                    if session.get(FindingEvidenceORM, e.evidence_id) is None:
+                        session.add(FindingEvidenceORM(
+                            evidence_id=e.evidence_id,
+                            finding_id=finding.finding_id,
+                            evidence_type=e.evidence_type,
+                            evidence_source=e.evidence_source,
+                            evidence_version=e.evidence_version,
+                            evidence_confidence=e.evidence_confidence,
+                            lineage_id=e.lineage_id,
+                            signature=e.signature(),
+                        ))
+                session.flush()
+
+            for iid in finding.interpretation_ids:
+                interp = self._interpretations.get(iid)
+                if interp is None:
+                    continue
+                existing_interp = session.get(FindingInterpORM, iid)
+                if existing_interp is None:
+                    repo.add_interpretation(
+                        interpretation_id=interp.interpretation_id,
+                        finding_id=finding.finding_id,
+                        interpretation_text=interp.interpretation_text,
+                        interpretation_type=interp.interpretation_type,
+                        interpretation_status=interp.interpretation_status,
+                        supporting_evidence=list(interp.supporting_evidence),
+                        confidence_level=interp.confidence_level,
+                        concept_refs=list(interp.concept_refs),
+                        signature=interp.signature(),
+                        lineage_id=interp.lineage_id,
+                    )
+                else:
+                    existing_interp.interpretation_status = interp.interpretation_status
+                    existing_interp.signature = interp.signature()
+                    session.flush()
+
+            if finding.lineage_id and self.lineage.exists(finding.lineage_id):
+                lin_repo = LineageSqlRepository(session)
+                for rec in self.lineage.chain(finding.lineage_id):
+                    lin_repo.record_node(
+                        lineage_id=rec.lineage_id, kind=rec.kind,
+                        lineage_version=rec.lineage_version, versions=rec.versions,
+                        inputs=rec.inputs, outputs=rec.outputs, parents=rec.parents,
+                    )
+            log = self._audit_logs.get(finding.finding_id)
+            if log is not None:
+                aud_repo = AuditSqlRepository(session)
+                last_seq = self._persisted_audit_seqs.get(finding.finding_id, -1)
+                for ev in log.events():
+                    if ev.seq > last_seq:
+                        aud_repo.append(
+                            stream_key=f"finding:{finding.finding_id}",
+                            kind=ev.kind,
+                            payload=ev.payload,
+                            actor_label=finding.owner,
+                            created_at_str=ev.created_at,
+                        )
+                        last_seq = ev.seq
+                self._persisted_audit_seqs[finding.finding_id] = last_seq
+
+    def get_finding(self, finding_id: str) -> Finding:
+        """Retrieve a Finding + mandatory Evidence + Interpretation IDs from PostgreSQL."""
+        if self.db_manager is None:
+            raise KeyError(f"Finding {finding_id!r} requires db_manager for cold retrieval.")
+        from backend.persistence_platform.db.session import session_scope
+        from backend.persistence_platform.db.models.clinical_review import ClinicalFinding as ClinicalFindingORM
+        from .models.domain import FindingEvidence, FindingInterpretation
+
+        with session_scope(self.db_manager) as session:
+            row = session.get(ClinicalFindingORM, finding_id)
+            if row is None:
+                raise KeyError(f"Finding {finding_id!r} not found.")
+            ev_tuple = tuple(
+                FindingEvidence(
+                    evidence_id=e.evidence_id, finding_id=e.finding_id,
+                    evidence_type=e.evidence_type, evidence_source=e.evidence_source,
+                    evidence_version=e.evidence_version, evidence_confidence=e.evidence_confidence,
+                    lineage_id=e.lineage_id,
+                )
+                for e in row.evidence
+            )
+            interp_ids = tuple(i.interpretation_id for i in row.interpretations)
+            for i in row.interpretations:
+                self._interpretations[i.interpretation_id] = FindingInterpretation(
+                    interpretation_id=i.interpretation_id, finding_id=i.finding_id,
+                    interpretation_text=i.interpretation_text,
+                    interpretation_type=i.interpretation_type,
+                    interpretation_status=i.interpretation_status,
+                    supporting_evidence=tuple(i.supporting_evidence_json),
+                    confidence_level=i.confidence_level,
+                    concept_refs=tuple(i.concept_refs_json),
+                    lineage_id=i.lineage_id,
+                )
+            return Finding(
+                identity=FindingIdentity(row.finding_id, row.review_id, row.case_id, row.study_id, "1.0.0"),
+                record=FindingRecord(
+                    observation=row.observation, category=row.category,
+                    region=row.region, notes=row.notes,
+                ),
+                metadata=FindingMetadata(author=row.author_user_id or ""),
+                status=FindingStatus(row.status),
+                version=FindingVersion(version=row.version, previous=None, reason="recovered"),
+                owner=row.author_user_id or "clinical-ops",
+                evidence=ev_tuple,
+                interpretation_ids=interp_ids,
+                lineage_id=row.lineage_id,
+                audit_head=row.audit_head,
+            )

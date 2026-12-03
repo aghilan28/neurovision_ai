@@ -44,12 +44,15 @@ class CaseService:
     """Stateful service holding the registry, a shared lineage tracker, and per-case audit logs."""
 
     def __init__(self, lineage_tracker: Optional[LineageTracker] = None,
-                 registry: Optional[CaseRegistry] = None):
+                 registry: Optional[CaseRegistry] = None,
+                 db_manager: object = None):
         self.registry = registry or CaseRegistry()
         self.lineage = lineage_tracker or LineageTracker()
         self.lifecycle = CaseLifecycle()
         self.validator = CaseValidator()
         self._audit_logs: dict[str, ImmutableAuditLog] = {}
+        self.db_manager = db_manager
+        self._persisted_audit_seqs: dict[str, int] = {}
 
     # --- accessors ------------------------------------------------------------
     def audit_log_for(self, case_id: str) -> ImmutableAuditLog:
@@ -58,7 +61,13 @@ class CaseService:
     # --- create ---------------------------------------------------------------
     def create_case(self, *, patient_key: str, case_key: str,
                     metadata: Optional[CaseMetadata] = None, owner: str = "clinical-ops",
-                    created_at: str = DETERMINISTIC_EPOCH) -> Case:
+                    created_at: str = DETERMINISTIC_EPOCH,
+                    caller: Optional[object] = None) -> Case:
+        if caller is not None:
+            from backend.application_platform.security.authorization import check_study_access
+            check_study_access(self.db_manager, caller=caller, required_action="case_write")
+            owner = getattr(caller, "user_id", owner)
+        self._active_caller = caller
         patient = mint_identity("patient", {"patient_key": patient_key})
         case = mint_identity("case", {"patient_id": patient.id, "case_key": case_key})
 
@@ -204,6 +213,127 @@ class CaseService:
             audit_state=case.audit_head, dependencies=case.dependencies,
             lineage_id=case.lineage_id, case_registry_version=CASE_REGISTRY_VERSION)
         self.registry.register(record)
+        if self.db_manager is not None:
+            self._persist_case_to_db(case)
+
+    def _persist_case_to_db(self, case: Case) -> None:
+        from ml.provenance import hash_obj
+        from backend.persistence_platform.db.session import session_scope
+        from backend.persistence_platform.db.repositories import (
+            AuditSqlRepository, ClinicalCaseSqlRepository, ClinicalStudySqlRepository,
+            DEFAULT_ORG_ID, LineageSqlRepository, PatientSqlRepository,
+        )
+
+        caller = getattr(self, "_active_caller", None)
+        org_id = getattr(caller, "organization_id", DEFAULT_ORG_ID) if caller is not None else DEFAULT_ORG_ID
+        owner_uid = getattr(caller, "user_id", None) if caller is not None else None
+
+        with session_scope(self.db_manager) as session:
+            PatientSqlRepository(session).upsert(
+                patient_id=case.patient_id,
+                external_patient_key_hash=hash_obj({"patient_id": case.patient_id}),
+                identity_version=case.patient.identity_version,
+                organization_id=org_id,
+                lineage_id=case.lineage_id,
+            )
+            ClinicalCaseSqlRepository(session).upsert(
+                case_id=case.case_id,
+                patient_id=case.patient_id,
+                organization_id=org_id,
+                owner_user_id=owner_uid,
+                version=case.version.version,
+                status=case.state.status.value,
+                title=case.metadata.title,
+                modality=case.metadata.modality,
+                priority=case.metadata.priority,
+                metadata=case.metadata.to_dict(),
+                transition_count=case.state.transition_count,
+                lineage_id=case.lineage_id,
+                audit_head=case.audit_head,
+            )
+            study_repo = ClinicalStudySqlRepository(session)
+            for st in case.studies:
+                study_repo.upsert(
+                    study_id=st.study_id,
+                    case_id=case.case_id,
+                    patient_id=case.patient_id,
+                    organization_id=org_id,
+                    owner_user_id=owner_uid,
+                    identity_version=st.identity_version,
+                    inference_id=st.inference_id,
+                    inference_lineage_id=st.inference_lineage_id,
+                    dataset_version=st.dataset_version,
+                    artifact_refs=st.artifact_refs,
+                )
+            if case.lineage_id and self.lineage.exists(case.lineage_id):
+                lin_repo = LineageSqlRepository(session)
+                for rec in self.lineage.chain(case.lineage_id):
+                    lin_repo.record_node(
+                        lineage_id=rec.lineage_id, kind=rec.kind,
+                        lineage_version=rec.lineage_version, versions=rec.versions,
+                        inputs=rec.inputs, outputs=rec.outputs, parents=rec.parents,
+                    )
+            log = self._audit_logs.get(case.case_id)
+            if log is not None:
+                aud_repo = AuditSqlRepository(session)
+                last_seq = self._persisted_audit_seqs.get(case.case_id, -1)
+                for ev in log.events():
+                    if ev.seq > last_seq:
+                        aud_repo.append(
+                            stream_key=f"case:{case.case_id}",
+                            kind=ev.kind,
+                            payload=ev.payload,
+                            actor_label=case.owner,
+                            created_at_str=ev.created_at,
+                        )
+                        last_seq = ev.seq
+                self._persisted_audit_seqs[case.case_id] = last_seq
+
+    def get_case(self, case_id: str, *, caller: Optional[object] = None) -> Case:
+        """Retrieve a Case from PostgreSQL (preserving Patient + StudyIdentity semantics)."""
+        if caller is not None:
+            from backend.application_platform.security.authorization import check_study_access
+            check_study_access(self.db_manager, caller=caller, case_id=case_id, required_action="read")
+        if self.db_manager is None:
+            raise KeyError(f"Case {case_id!r} requires db_manager for cold retrieval.")
+        from backend.persistence_platform.db.session import session_scope
+        from backend.persistence_platform.db.repositories import (
+            ClinicalCaseSqlRepository, ClinicalStudySqlRepository, PatientSqlRepository,
+        )
+
+        with session_scope(self.db_manager) as session:
+            row = ClinicalCaseSqlRepository(session).get(case_id)
+            if row is None:
+                raise KeyError(f"Case {case_id!r} not found.")
+            pat = PatientSqlRepository(session).get(row.patient_id)
+            studies_rows = ClinicalStudySqlRepository(session).list_for_case(case_id)
+            studies = tuple(
+                StudyIdentity(
+                    study_id=s.study_id, case_id=s.case_id, identity_version=s.identity_version,
+                    inference_id=s.inference_id, inference_lineage_id=s.inference_lineage_id,
+                    dataset_version=s.dataset_version, artifact_refs=dict(s.artifact_refs_json),
+                )
+                for s in studies_rows
+            )
+            meta_d = dict(row.metadata_json or {})
+            return Case(
+                identity=CaseIdentity(row.case_id, row.patient_id, "1.0.0"),
+                patient=PatientIdentity(row.patient_id, pat.identity_version if pat else "1.0.0"),
+                metadata=CaseMetadata(
+                    title=meta_d.get("title", row.title),
+                    modality=meta_d.get("modality", row.modality),
+                    priority=meta_d.get("priority", row.priority),
+                    tags=tuple(meta_d.get("tags", ())),
+                    notes=meta_d.get("notes", ""),
+                    deidentified=bool(meta_d.get("deidentified", True)),
+                ),
+                state=CaseState(CaseStatus(row.status), transition_count=row.transition_count),
+                version=CaseVersion(version=row.version, previous=None, reason="recovered"),
+                owner=row.owner_user_id or "clinical-ops",
+                studies=studies,
+                lineage_id=row.lineage_id,
+                audit_head=row.audit_head,
+            )
 
     def _import_lineage_records(self, records: dict) -> None:
         """Record V1 lineage nodes into the shared tracker so chains verify across V1+V2."""

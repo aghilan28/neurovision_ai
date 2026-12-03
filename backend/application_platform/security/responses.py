@@ -61,5 +61,32 @@ def register_security_exception_handlers(app) -> None:
                 "error": "unauthorized", "code": code.value,
                 "message": message_for(code), "status": 401, "operation": ""})
 
+    from .authorization import AuthorizationError
+
+    @app.exception_handler(AuthorizationError)
+    async def _on_authorization_error(_request, exc: AuthorizationError):  # noqa: ANN001
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": "forbidden", "code": exc.code, "message": str(exc), "status": exc.http_status},
+        )
+
+    try:
+        from backend.application_backend.auth import SsoError
+    except Exception:  # noqa: BLE001
+        SsoError = None  # type: ignore
+
+    if SsoError is not None:
+        @app.exception_handler(SsoError)
+        async def _on_sso_error(_request, exc):  # noqa: ANN001
+            return JSONResponse(
+                status_code=getattr(exc, "http_status", 401),
+                content={
+                    "error": "sso_error",
+                    "code": getattr(exc, "code", "sso_error"),
+                    "message": str(exc),
+                    "status": getattr(exc, "http_status", 401),
+                },
+            )
+
 
 __all__ = ["AuthenticationFailure", "register_security_exception_handlers"]

@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from ...session.repository import UserSession, UserSessionRepository
 from ...service import ApplicationPlatformService
+from ..dependencies import get_service, require_auth, require_csrf
 
 logger = logging.getLogger("nv.api.session")
 
@@ -22,7 +23,7 @@ router = APIRouter(tags=["session"])
 _session_repo: Optional[UserSessionRepository] = None
 
 # Stable signing secret from environment, with runtime fallback for test predictability
-_SESSION_SECRET = os.environ.get("NV_SESSION_SECRET", "neurovision-development-session-secret-key-32b").encode("utf-8")
+_SESSION_SECRET = (os.environ.get("NV_SESSION_SECRET") or secrets.token_hex(32)).encode("utf-8")
 _DEV_COOKIE_NAME = "nv_dev_session"
 
 
@@ -45,12 +46,20 @@ def _verify_dev_session_cookie(cookie_val: Optional[str]) -> Optional[str]:
     return None
 
 
-def get_service(request: Request) -> ApplicationPlatformService:
-    return getattr(request.app.state, "service", None)
-
-
-def get_session_repo(svc: Optional[ApplicationPlatformService] = None) -> UserSessionRepository:
+def get_session_repo(
+    svc: Optional[ApplicationPlatformService] = None,
+    request: Optional[Request] = None,
+) -> UserSessionRepository:
     global _session_repo
+    db_mgr = getattr(svc, "_db", None) if svc is not None else None
+    if db_mgr is None and request is not None:
+        db_mgr = getattr(request.app.state, "db", None)
+    if db_mgr is not None:
+        return UserSessionRepository(db_manager=db_mgr)
+    if request is not None:
+        cfg = getattr(request.app.state, "config", None)
+        if cfg is not None and getattr(cfg, "require_database", False):
+            raise RuntimeError("Database is required (NV_REQUIRE_DATABASE=1); refusing JSON session fallback.")
     if _session_repo is None:
         root = svc._state_store.root if svc and hasattr(svc, "_state_store") and svc._state_store else os.path.abspath("data/sessions")
         _session_repo = UserSessionRepository(root)
@@ -100,13 +109,13 @@ def resolve_owner(
 
 @router.get("/session/current", response_class=JSONResponse)
 @router.get("/api/v1/session/current", response_class=JSONResponse, include_in_schema=False)
-async def get_current_session(
+def get_current_session(
     request: Request,
-    authorization: Optional[str] = Header(default=None),
+    ctx=Depends(require_auth),
     svc: ApplicationPlatformService = Depends(get_service),
 ):
-    owner, new_cookie = resolve_owner(request, authorization, svc=svc)
-    repo = get_session_repo(svc)
+    owner = f"user_{ctx.user_id}"
+    repo = get_session_repo(svc, request)
     sess = repo.get_session(owner)
     if not sess:
         payload = {"active_session": None}
@@ -121,22 +130,19 @@ async def get_current_session(
                 "last_prediction": sess.last_prediction,
             }
         }
-    response = JSONResponse(content=payload, status_code=status.HTTP_200_OK)
-    if new_cookie:
-        response.set_cookie(key=_DEV_COOKIE_NAME, value=new_cookie, httponly=True, samesite="lax")
-    return response
+    return JSONResponse(content=payload, status_code=status.HTTP_200_OK)
 
 
 @router.post("/session/current", response_class=JSONResponse)
 @router.post("/api/v1/session/current", response_class=JSONResponse, include_in_schema=False)
-async def patch_current_session(
+def patch_current_session(
     request: Request,
     payload: Dict[str, Any] = Body(...),
-    authorization: Optional[str] = Header(default=None),
+    ctx=Depends(require_csrf),
     svc: ApplicationPlatformService = Depends(get_service),
 ):
-    owner, new_cookie = resolve_owner(request, authorization, svc=svc)
-    repo = get_session_repo(svc)
+    owner = f"user_{ctx.user_id}"
+    repo = get_session_repo(svc, request)
     sess = repo.get_session(owner)
     inc = bool(payload.get("include_in_report", False))
 
@@ -160,7 +166,4 @@ async def patch_current_session(
             "last_prediction": sess.last_prediction,
         }
     }
-    response = JSONResponse(content=resp, status_code=status.HTTP_200_OK)
-    if new_cookie:
-        response.set_cookie(key=_DEV_COOKIE_NAME, value=new_cookie, httponly=True, samesite="lax")
-    return response
+    return JSONResponse(content=resp, status_code=status.HTTP_200_OK)

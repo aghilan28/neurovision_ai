@@ -98,10 +98,18 @@ class ApplicationPlatformService:
     def __init__(self, *, workspace_dir: Optional[str] = None,
                  lineage_tracker: Optional[LineageTracker] = None,
                  analysis_seconds: float = DEFAULT_ANALYSIS_SECONDS,
-                 persistence_root: Optional[str] = None) -> None:
+                 persistence_root: Optional[str] = None,
+                 db_manager: object = None,
+                 blob_store: object = None) -> None:
         self.lineage = lineage_tracker or LineageTracker()
         self.backend = ApplicationBackendService(workspace_dir=workspace_dir,
-                                                 lineage_tracker=self.lineage)
+                                                 lineage_tracker=self.lineage,
+                                                 db_manager=db_manager)
+        from backend.clinical_review import ReviewService
+        from backend.clinical_findings import FindingService
+        self.cases = self.backend.case_service
+        self.reviews = ReviewService(lineage_tracker=self.lineage, db_manager=db_manager)
+        self.findings = FindingService(lineage_tracker=self.lineage, db_manager=db_manager)
         self.registry = ApplicationRegistry()
         self.readiness_engine = ApplicationReadinessEngine()
         self.validator = ApplicationIntegrityValidator()
@@ -113,12 +121,21 @@ class ApplicationPlatformService:
         self._reports: dict[str, dict] = {}
         # DBE-3: authoritative content/identity index for deterministic duplicate handling.
         self._duplicates = DuplicateDetector()
-        # DBE-4: durable application state (reuses the DRP-4 StorageEngine). When a persistence
-        # root is configured, state survives restart: persisted on each accepted analysis,
-        # recovered on construction. None -> ephemeral (the historical in-memory behaviour).
-        root = persistence_root or default_persistence_root(workspace_dir)
-        self._state_store: Optional[ApplicationStateStore] = (
-            ApplicationStateStore(root) if root else None)
+        self._db = db_manager
+        self._blob_store = blob_store
+        self._pg = None
+        if self._db is not None:
+            from backend.persistence_platform.db.service_bridge import PostgresPersistenceCoordinator
+            self._pg = PostgresPersistenceCoordinator(self._db, self._blob_store)
+            # PostgreSQL is the single authoritative runtime writer when enabled (no JSON dual-write).
+            self._state_store = None
+        else:
+            # DBE-4: durable application state (reuses the DRP-4 StorageEngine). When a persistence
+            # root is configured, state survives restart: persisted on each accepted analysis,
+            # recovered on construction. None -> ephemeral (the historical in-memory behaviour).
+            root = persistence_root or default_persistence_root(workspace_dir)
+            self._state_store: Optional[ApplicationStateStore] = (
+                ApplicationStateStore(root) if root else None)
         self._recovery: Optional[RecoveryReport] = None
         # MP-3: the model-recovery report produced by the startup lifecycle (set by
         # lifecycle.recover_model). None until recovery runs (e.g. direct service use).
@@ -167,9 +184,28 @@ class ApplicationPlatformService:
     # =========================================================================
     def register(self, *, username: str, password: str, roles=None,
                  created_at: str = DETERMINISTIC_EPOCH):
-        return self.backend.api.handle(ApiRequest(ApiOperation.REGISTER_USER, {
+        resp = self.backend.api.handle(ApiRequest(ApiOperation.REGISTER_USER, {
             "username": username, "password": password, "roles": roles or ["clinician"]}),
             created_at=created_at)
+        if resp.ok and self._pg is not None:
+            user = self.backend.users.get_by_username(username)
+            cred = self.backend.auth.credentials.get(user.user_id) if user else None
+            if user is not None:
+                self._pg.persist_user(
+                    user_id=user.user_id,
+                    username=user.username,
+                    roles=[r.value for r in user.roles],
+                    status=user.status.value,
+                    version=user.version.version,
+                    salt_hex=cred.salt_hex if cred else None,
+                    hash_hex=cred.hash_hex if cred else None,
+                    iterations=cred.iterations if cred else None,
+                    metadata=user.metadata,
+                    lineage_id=user.lineage_id,
+                    audit_head=user.audit_head,
+                    is_service_account=bool(username == "op"),
+                )
+        return resp
 
     def login(self, *, username: str, password: str, created_at: str = DETERMINISTIC_EPOCH):
         """Authenticate a user and return the login result.
@@ -178,6 +214,29 @@ class ApplicationPlatformService:
         ``.user_id`` and ``.session_id``) so the frontend cookie carries real identity
         metadata instead of placeholders.
         """
+        # Hydrate / refresh user & credential from authoritative PostgreSQL state
+        if self._pg is not None:
+            pg_user = self._pg.get_user_and_credential(username)
+            if pg_user is not None:
+                from backend.application_backend.storage import CredentialRecord
+                rec = self.backend.users.restore_persisted_user(
+                    user_id=pg_user["user_id"],
+                    username=pg_user["username"],
+                    roles=pg_user["roles"],
+                    status=pg_user["status"],
+                    metadata=pg_user["metadata"],
+                    created_at=created_at,
+                )
+                c = pg_user.get("credential")
+                if c is not None:
+                    self.backend.auth.credentials.put(CredentialRecord(
+                        user_id=rec.user_id,
+                        salt_hex=c["salt_hex"],
+                        hash_hex=c["hash_hex"],
+                        iterations=c["iterations"],
+                        algorithm=c["algorithm"],
+                    ))
+
         resp = self.backend.api.handle(ApiRequest(ApiOperation.LOGIN, {
             "username": username, "password": password}), created_at=created_at)
         if not resp.ok:
@@ -188,23 +247,74 @@ class ApplicationPlatformService:
             user_id=body.get("user_id", "u-1"),
             session_id=body.get("session_id", "s-1"),
         )
+        if self._pg is not None:
+            from backend.application_backend.auth.tokens import token_fingerprint
+            tfp = token_fingerprint(body["token"])
+            sess_rec = self.backend.auth.sessions.find(session_ns.session_id)
+            self._pg.persist_auth_session(
+                session_id=session_ns.session_id,
+                user_id=session_ns.user_id,
+                token_fingerprint=tfp,
+                status="active",
+                version=sess_rec.version.version if sess_rec else "v1",
+                lineage_id=sess_rec.lineage_id if sess_rec else None,
+                audit_head=sess_rec.audit_head if sess_rec else None,
+            )
         return SimpleNamespace(token=body["token"], session=session_ns)
+
+    def revoke_session(self, *, token: Optional[str] = None, session_id: Optional[str] = None,
+                       created_at: str = DETERMINISTIC_EPOCH):
+        """Durably revoke an authentication session (by raw token or session_id)."""
+        return self.backend.auth.revoke_session(
+            token=token, session_id=session_id, created_at=created_at
+        )
 
     # =========================================================================
     # DBE-5: hardened request authentication (the boundary guard)
     # =========================================================================
     def authenticate_request(self, authorization, *, operation,
                              created_at: str = DETERMINISTIC_EPOCH):
-        """Classify an inbound bearer credential for ``operation`` — never raises, never 500.
-
-        Reuses the operative ``AuthService`` + the existing authorization policy via the
-        DBE-5 ``classify_request``. On any failure it emits a security audit event (carrying
-        only a token *fingerprint*, never the raw token) so invalid/expired/forbidden
-        attempts are auditable, and returns a deterministic ``TokenClassification`` the
-        endpoint maps to a controlled 401/403. A valid+authorized credential returns an
-        ``ok`` classification with the validated session + user.
-        """
+        """Classify an inbound bearer credential for ``operation`` — never raises, never 500."""
         from .security import classify_request
+
+        if self._pg is not None and isinstance(authorization, str) and authorization.startswith("Bearer "):
+        if isinstance(authorization, str) and authorization.startswith("Bearer "):
+            raw_tok = authorization.split(" ", 1)[1].strip()
+            if raw_tok and self.backend.auth.validate_session(raw_tok) is None:
+                from backend.application_backend.auth.tokens import token_fingerprint
+                from backend.application_backend.models.domain import (
+                    BackendVersion, SessionRecord, SessionStatus,
+                )
+                tfp = token_fingerprint(raw_tok)
+                pg_sess = self._pg.get_auth_session_by_tfp(tfp)
+                if pg_sess is not None and pg_sess.get("user"):
+                    uinfo = pg_sess["user"]
+                    if not self.backend.users.exists(uinfo["user_id"]):
+                        self.backend.users.create_user(
+                            username=uinfo["username"],
+                            roles=uinfo["roles"],
+                            metadata=uinfo.get("metadata") or {},
+                            created_at=created_at,
+                        )
+                    self.backend.auth.sessions.put(
+                        SessionRecord(
+                            session_id=pg_sess["session_id"],
+                            user_id=pg_sess["user_id"],
+                            token_fingerprint=tfp,
+                            status=SessionStatus(pg_sess["status"]),
+                            version=BackendVersion(
+                                version=pg_sess["version"], previous=None, reason="recovered"
+                            ),
+                            lineage_id=pg_sess.get("lineage_id"),
+                            audit_head=pg_sess.get("audit_head"),
+                        ),
+                        allow_update=True,
+                    )
+                    self.backend.auth.rehydrate_session_index()
+            if raw_tok:
+                # Delegate to AuthService.validate_session so PostgreSQL restoration
+                # uses restore_persisted_user and enforces status/expiry/org checks.
+                self.backend.auth.validate_session(raw_tok)
 
         ctx = classify_request(auth_service=self.backend.auth, authorization=authorization,
                                operation=operation)
@@ -236,13 +346,30 @@ class ApplicationPlatformService:
     # =========================================================================
     def upload_and_analyze(self, *, token: str, filename: str, content: bytes,
                            patient_key: Optional[str] = None, case_key: Optional[str] = None,
-                           created_at: str = DETERMINISTIC_EPOCH) -> AnalysisOutcome:
+                           created_at: str = DETERMINISTIC_EPOCH,
+                           prestored_blob_ref: object = None,
+                           caller_user_id: Optional[str] = None,
+                           caller_organization_id: Optional[str] = None) -> AnalysisOutcome:
         """The end-to-end user workflow: upload -> validate -> analyze -> predict -> report."""
         if not self._model_info or getattr(self.backend, "model_context", None) is None:
             raise ApplicationPlatformError("no model prepared; call prepare_model() first")
 
+        resolved_uid = caller_user_id
+        if resolved_uid is None and token:
+            auth_sess = self.backend.auth.validate_session(token)
+            if auth_sess is not None:
+                resolved_uid = auth_sess.user_id
+        effective_uid = resolved_uid or "(session)"
+
         # --- T3-D: validate the real EEG bytes + prepare a bounded segment ---
         v = validate_eeg_bytes(content, filename)
+
+        # Persist complete original EDF/EDF+ bytes durably BEFORE bounded cropping when blob_store is active.
+        blob_ref = prestored_blob_ref
+        if v.ok and self._blob_store is not None and blob_ref is None:
+            ext = os.path.splitext(os.path.basename(filename))[1] or ".edf"
+            blob_ref = self._blob_store.put_bytes(bytes(content), ext=ext)
+
         content_fp = mint("app_upload", {"filename": os.path.basename(filename),
                                          "sha": __import__("ml.provenance", fromlist=["hash_obj"])
                                          .hash_obj({"len": len(content)})})
@@ -250,6 +377,18 @@ class ApplicationPlatformService:
                                         "fmt": v.fmt.value if v.fmt else "unknown",
                                         "sfreq": v.sampling_frequency, "nch": v.n_channels,
                                         "dur": round(v.duration_seconds, 3)})
+
+        # --- PostgreSQL authoritative duplicate lookup across restarts/workers ---
+        if v.ok and self._pg is not None and blob_ref is not None:
+            existing_pg = self._pg.find_existing_analysis_by_sha256(blob_ref.checksum_sha256)
+            if existing_pg is not None:
+                _ex_up_id, ex_an_id = existing_pg
+                prior = self.get_analysis(ex_an_id)
+                self.audit.append("upload_duplicate", {
+                    "upload_id": upload_id, "classification": "EXACT_DUPLICATE",
+                    "existing_analysis_id": ex_an_id,
+                    "content_hash": f"sha+{blob_ref.content_fingerprint}"}, created_at=created_at)
+                return replace(prior, duplicate_classification="EXACT_DUPLICATE", is_duplicate=True)
 
         # --- DBE-3: classify the upload BEFORE any registration (never crash on duplicates) ---
         decision = self._duplicates.classify(content=content, upload_id=upload_id, valid=v.ok)
@@ -303,7 +442,7 @@ class ApplicationPlatformService:
 
         # --- T3-F: prediction request + result (traceable) ---
         preq = build_prediction_request(
-            upload_id=upload_id, user_id="(session)", model_id=self._model_info["model_id"],
+            upload_id=upload_id, user_id=effective_uid, model_id=self._model_info["model_id"],
             architecture=self._model_info["architecture"], created_at=created_at)
         preq_node = self.lineage.record(make_prediction_request_lineage(
             preq.prediction_request_id, up_node.lineage_id, model_node.lineage_id,
@@ -327,7 +466,7 @@ class ApplicationPlatformService:
                                             "prediction_result_id": pres.prediction_result_id})
         workflow_id = mint("app_workflow", {"upload_id": upload_id, "analysis_id": analysis_id})
         analysis = AnalysisRecord(
-            analysis_id=analysis_id, upload_id=upload_id, user_id="(session)",
+            analysis_id=analysis_id, upload_id=upload_id, user_id=effective_uid,
             workflow_id=workflow_id, backend_analysis_id=ba.backend_analysis_id,
             prediction_request_id=preq.prediction_request_id,
             prediction_result_id=pres.prediction_result_id, status=WorkflowStatus.COMPLETED,
@@ -394,8 +533,52 @@ class ApplicationPlatformService:
         # DBE-3: index this accepted upload so future identical uploads are detected + reused.
         self._duplicates.record(content_hash_value=decision.content_hash,
                                 upload_id=upload_id, analysis_id=analysis_id)
-        # DBE-4: durably persist the accepted analysis so it survives a restart.
-        if self._state_store is not None:
+        # Phase 3: PostgreSQL is authoritative when configured; otherwise fall back to DBE-4 StorageEngine.
+        if self._pg is not None and blob_ref is not None:
+            from backend.real_model_training.data import FEATURE_NAMES
+            from .api.routers.clinical import _format_clinical_report
+
+            clinical_payload = _format_clinical_report(analysis_id, outcome, report_payloads)
+            lineage_dicts = [
+                rec.to_dict() for rec in self.lineage.all().values()
+            ]
+            audit_dicts = [
+                {
+                    "kind": ev.kind,
+                    "payload": ev.payload,
+                    "created_at": ev.created_at,
+                }
+                for ev in self.audit.events()
+            ]
+            self._pg.persist_complete_analysis(
+                blob_ref=blob_ref,
+                outcome=outcome,
+                report_payloads=report_payloads,
+                clinical_payload=clinical_payload,
+                model_info=self._model_info,
+                feature_names=list(FEATURE_NAMES),
+                owner_user_id=resolved_uid,
+                patient_key=patient_key,
+                case_key=case_key,
+                audit_events=audit_dicts,
+                lineage_nodes=lineage_dicts,
+            )
+            if resolved_uid is not None and self._db is not None:
+                from backend.persistence_platform.db.models.analysis import AnalysisResult
+                from backend.persistence_platform.db.repositories import StudyAssignmentSqlRepository
+                from backend.persistence_platform.db.session import session_scope
+
+                with session_scope(self._db) as db_sess:
+                    ar = db_sess.get(AnalysisResult, analysis_id)
+                    if ar is not None and ar.study_id:
+                        StudyAssignmentSqlRepository(db_sess).assign(
+                            assignment_id=f"assign_{ar.study_id}_{resolved_uid}_owner",
+                            study_id=ar.study_id,
+                            user_id=resolved_uid,
+                            assigned_by_user_id=resolved_uid,
+                            access_role="owner",
+                        )
+        elif self._state_store is not None:
             self._state_store.persist_analysis(serialize_outcome(
                 outcome, report_payloads, content_hash=decision.content_hash,
                 upload_id=upload_id, model_info=self._model_info))
@@ -406,6 +589,12 @@ class ApplicationPlatformService:
     # =========================================================================
     def report_payloads(self, analysis_id: str) -> dict:
         if analysis_id not in self._reports:
+            if self._pg is not None:
+                bundle = self._pg.load_outcome_bundle(analysis_id)
+                if bundle is not None:
+                    self._analyses[analysis_id] = reconstruct_outcome(bundle["outcome"])
+                    self._reports[analysis_id] = bundle["report_payloads"]
+                    return self._reports[analysis_id]
             raise KeyError(f"no reports for analysis {analysis_id!r}")
         return self._reports[analysis_id]
 
@@ -529,7 +718,7 @@ class ApplicationPlatformService:
 
     @property
     def persistence_enabled(self) -> bool:
-        return self._state_store is not None
+        return self._pg is not None or self._state_store is not None
 
     def _register(self, kind, entity_id, version, lineage_id, created_at, *, deps=()) -> None:
         # DBE-3: idempotent registration. The duplicate detector short-circuits before we get
@@ -545,6 +734,15 @@ class ApplicationPlatformService:
 
     def get_analysis(self, analysis_id: str) -> AnalysisOutcome:
         if analysis_id not in self._analyses:
+            if self._pg is not None:
+                bundle = self._pg.load_outcome_bundle(analysis_id)
+                if bundle is not None:
+                    outcome = reconstruct_outcome(bundle["outcome"])
+                    self._analyses[analysis_id] = outcome
+                    self._reports[analysis_id] = bundle["report_payloads"]
+                    if outcome.upload is not None:
+                        self._uploads[outcome.upload.upload_id] = outcome.upload
+                    return outcome
             raise KeyError(f"analysis {analysis_id!r} not found")
         return self._analyses[analysis_id]
 
@@ -553,6 +751,12 @@ class ApplicationPlatformService:
     # =========================================================================
     def get_upload(self, upload_id: str) -> UploadRecord:
         if upload_id not in self._uploads:
+            if self._pg is not None:
+                up_dict = self._pg.get_upload_dict(upload_id)
+                if up_dict is not None:
+                    rec = UploadRecord.from_dict(up_dict)
+                    self._uploads[upload_id] = rec
+                    return rec
             raise KeyError(f"upload {upload_id!r} not found")
         return self._uploads[upload_id]
 
@@ -569,9 +773,13 @@ class ApplicationPlatformService:
         return self.get_analysis(analysis_id).readiness
 
     def list_analyses(self) -> list:
+        if self._pg is not None:
+            return sorted(set(self._analyses) | set(self._pg.list_analysis_ids()))
         return sorted(self._analyses)
 
     def list_uploads(self) -> list:
+        if self._pg is not None:
+            return sorted(set(self._uploads) | set(self._pg.list_upload_ids()))
         return sorted(self._uploads)
 
     # =========================================================================

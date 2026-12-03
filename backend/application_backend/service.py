@@ -59,7 +59,8 @@ class ApplicationBackendService:
     """The governed Application Backend hub."""
 
     def __init__(self, *, workspace_dir: Optional[str] = None,
-                 lineage_tracker: Optional[LineageTracker] = None, entropy=None):
+                 lineage_tracker: Optional[LineageTracker] = None, entropy=None,
+                 db_manager: object = None):
         self.workspace = os.path.abspath(workspace_dir or tempfile.mkdtemp(prefix="nv_appbackend_"))
         os.makedirs(self.workspace, exist_ok=True)
         self.lineage = lineage_tracker or LineageTracker()
@@ -67,7 +68,7 @@ class ApplicationBackendService:
         # --- reused platform services (shared tracker) ---
         self.eeg_store = LocalEEGStore(os.path.join(self.workspace, "raw"))
         self.processed_store = ProcessedSignalStore(os.path.join(self.workspace, "proc"))
-        self.case_service = CaseService(lineage_tracker=self.lineage)
+        self.case_service = CaseService(lineage_tracker=self.lineage, db_manager=db_manager)
         self.eeg_service = EEGFoundationService(self.eeg_store, lineage_tracker=self.lineage)
         self.signal_service = SignalProcessingService(self.eeg_store, self.processed_store,
                                                        lineage_tracker=self.lineage)
@@ -80,7 +81,8 @@ class ApplicationBackendService:
         self.registry = BackendRegistry()
         self.users = UserService(lineage_tracker=self.lineage, registry=self.registry)
         self.auth = AuthService(users=self.users, lineage_tracker=self.lineage,
-                                registry=self.registry, entropy=entropy or SecureEntropy())
+                                registry=self.registry, entropy=entropy or SecureEntropy(),
+                                db_manager=db_manager)
         self.workflow_service = EegWorkflowService(
             lineage_tracker=self.lineage, case_service=self.case_service,
             eeg_service=self.eeg_service, signal_service=self.signal_service,

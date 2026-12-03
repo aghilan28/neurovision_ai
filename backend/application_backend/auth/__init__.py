@@ -12,9 +12,21 @@ from .tokens import (
     EntropySource, SecureEntropy, DeterministicEntropy, generate_token, token_fingerprint,
 )
 from .service import AuthService, AuthError, LoginResult
+from .sso import (
+    ExternalIdentityResolver,
+    IdentityProviderAdapter,
+    NormalizedExternalIdentity,
+    OIDCAdapter,
+    RedirectInstruction,
+    SAMLAdapter,
+    SsoError,
+    validate_redirect_target,
+)
 
 __all__ = [
     "hash_password", "verify_password",
     "EntropySource", "SecureEntropy", "DeterministicEntropy", "generate_token", "token_fingerprint",
     "AuthService", "AuthError", "LoginResult",
+    "SsoError", "NormalizedExternalIdentity", "RedirectInstruction", "IdentityProviderAdapter",
+    "OIDCAdapter", "SAMLAdapter", "ExternalIdentityResolver", "validate_redirect_target",
 ]

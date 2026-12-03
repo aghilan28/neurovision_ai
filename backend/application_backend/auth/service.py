@@ -53,12 +53,14 @@ class AuthService:
 
     def __init__(self, *, users: UserService, lineage_tracker: Optional[LineageTracker] = None,
                  registry: Optional[BackendRegistry] = None,
-                 entropy: Optional[EntropySource] = None, iterations: int = PBKDF2_ITERATIONS):
+                 entropy: Optional[EntropySource] = None, iterations: int = PBKDF2_ITERATIONS,
+                 db_manager: object = None):
         self.users = users
         self.lineage = lineage_tracker or users.lineage
         self.registry = registry or users.registry
         self.entropy = entropy or SecureEntropy()
         self.iterations = iterations
+        self.db_manager = db_manager
         self.credentials = CredentialStore()
         self.sessions = make_session_store()
         # PART 1 + PART 2: Both indexes are initialized unconditionally at construction
@@ -167,6 +169,62 @@ class AuthService:
         self._session_by_tfp[tfp] = session_id
         return LoginResult(session=session, token=token)
 
+    def create_external_session(
+        self,
+        *,
+        user_id: str,
+        username: str,
+        roles: list[str],
+        metadata: Optional[dict] = None,
+        created_at: str = DETERMINISTIC_EPOCH,
+    ) -> LoginResult:
+        """Mint an active AuthService session for a validated SSO user."""
+        self.users.restore_persisted_user(
+            user_id=user_id,
+            username=username,
+            roles=roles,
+            status="active",
+            metadata=metadata,
+            created_at=created_at,
+        )
+
+        token = generate_token(self.entropy)
+        tfp = token_fingerprint(token)
+        identity_obj = mint_identity("session", {"user_id": user_id, "session_key": tfp})
+        session_id = identity_obj.id
+
+        node = self.lineage.record(make_session_lineage(
+            session_id, user_id, None, created_at=created_at))
+        log = make_backend_audit_log()
+        self._session_audit_logs[session_id] = log
+        log.append("session_created", {"session_id": session_id, "user_id": user_id,
+                                       "token_fingerprint": tfp, "lineage_id": node.lineage_id},
+                   created_at=created_at)
+
+        session = self._assemble_session(
+            session_id=session_id, user_id=user_id, token_fingerprint=tfp,
+            status=SessionStatus.ACTIVE, previous=None, reason="sso_created",
+            created_at=created_at, lineage_id=node.lineage_id, log=log)
+        self._store_session(session)
+        self._session_by_tfp[tfp] = session_id
+        return LoginResult(session=session, token=token)
+
+    def revoke_all_user_sessions(self, user_id: str, *, created_at: str = DETERMINISTIC_EPOCH) -> int:
+        """Revoke every active session for ``user_id`` in memory and PostgreSQL."""
+        count = 0
+        for sess in list(self.sessions.values()):
+            if sess.user_id == user_id and sess.status == SessionStatus.ACTIVE:
+                self.revoke_session(session_id=sess.session_id, created_at=created_at)
+                count += 1
+        if self.db_manager is not None:
+            from backend.persistence_platform.db.repositories import AuthSessionSqlRepository
+            from backend.persistence_platform.db.session import session_scope
+
+            with session_scope(self.db_manager) as db_sess:
+                db_count = AuthSessionSqlRepository(db_sess).revoke_all_for_user(user_id)
+                count = max(count, db_count)
+        return count
+
     # --- PART 3: hardened session validation -----------------------------------
     def validate_session(self, token: str) -> Optional[SessionRecord]:
         """Return the active session for ``token`` or ``None`` (no exception).
@@ -180,6 +238,14 @@ class AuthService:
             return None
         from .tokens import token_fingerprint as _tfp
         tfp = _tfp(token)
+
+        # When PostgreSQL is active, always consult the authoritative auth_sessions table
+        # so revocations/expirations across restarts or worker processes take effect immediately.
+        if self.db_manager is not None:
+            try:
+                self._sync_session_from_db(tfp=tfp)
+            except Exception:
+                return None
 
         # Primary lookup: O(1) index.
         session_id = self._session_by_tfp.get(tfp)
@@ -233,6 +299,8 @@ class AuthService:
             tfp = token_fingerprint(token)
         except Exception:  # noqa: BLE001 — never raise from classification
             return "unknown", None
+        if self.db_manager is not None:
+            self._sync_session_from_db(tfp=tfp)
         session_id = self._session_by_tfp.get(tfp)
         if session_id is None:
             for sess in self.sessions.values():
@@ -256,9 +324,12 @@ class AuthService:
     # --- revocation -----------------------------------------------------------
     def revoke_session(self, *, token: Optional[str] = None, session_id: Optional[str] = None,
                        created_at: str = DETERMINISTIC_EPOCH) -> SessionRecord:
-        """Revoke a session (by raw token or by session id)."""
-        if session_id is None and token is not None:
-            tfp = token_fingerprint(token)
+        """Revoke a session (by raw token or by session id), durably when db_manager is active."""
+        tfp = token_fingerprint(token) if (session_id is None and token is not None) else None
+        if self.db_manager is not None:
+            self._sync_session_from_db(tfp=tfp, session_id=session_id)
+
+        if session_id is None and tfp is not None:
             session_id = self._session_by_tfp.get(tfp)
             if session_id is None:
                 for sess in self.sessions.values():
@@ -279,8 +350,92 @@ class AuthService:
             token_fingerprint=current.token_fingerprint, status=SessionStatus.REVOKED,
             previous=current.version.version, reason="revoked", created_at=created_at,
             lineage_id=current.lineage_id, log=log)
+        if self.db_manager is not None:
+            self._persist_revocation_to_db(session, created_at=created_at)
         self._store_session(session, allow_update=True)
         return session
+
+    def _sync_session_from_db(self, *, tfp: Optional[str] = None, session_id: Optional[str] = None) -> None:
+        from backend.persistence_platform.db.base import utc_now
+        from backend.persistence_platform.db.repositories import (
+            AuthSessionSqlRepository, OrganizationSqlRepository, UserSqlRepository,
+        )
+        from backend.persistence_platform.db.session import session_scope
+
+        with session_scope(self.db_manager) as db_sess:
+            repo = AuthSessionSqlRepository(db_sess)
+            row = (
+                repo.get_by_token_fingerprint(tfp)
+                if tfp is not None
+                else (repo.get_by_id(session_id) if session_id is not None else None)
+            )
+            if row is None:
+                return
+            u_row = UserSqlRepository(db_sess).get_by_id(row.user_id)
+            effective_status = SessionStatus(row.status)
+            if u_row is None:
+                effective_status = SessionStatus.REVOKED
+            else:
+                org_row = OrganizationSqlRepository(db_sess).get_by_id(u_row.organization_id)
+                if org_row is None or org_row.status != "active" or org_row.is_quarantine:
+                    effective_status = SessionStatus.REVOKED
+                self.users.restore_persisted_user(
+                    user_id=u_row.user_id,
+                    username=u_row.username,
+                    roles=list(u_row.roles_json),
+                    status=u_row.status,
+                    metadata=dict(u_row.metadata_json),
+                    version=u_row.version,
+                    lineage_id=u_row.lineage_id,
+                    audit_head=u_row.audit_head,
+                )
+            if row.expires_at is not None:
+                exp = row.expires_at
+                now = utc_now()
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=now.tzinfo)
+                if exp <= now:
+                    effective_status = SessionStatus.REVOKED
+
+            rec = SessionRecord(
+                session_id=row.session_id,
+                user_id=row.user_id,
+                token_fingerprint=row.token_fingerprint,
+                status=effective_status,
+                version=BackendVersion(version=row.version, previous=None, reason="db_sync"),
+                created_at=DETERMINISTIC_EPOCH,
+                lineage_id=row.lineage_id,
+                audit_head=row.audit_head,
+            )
+            self.sessions.put(rec, allow_update=True)
+            self._session_by_tfp[row.token_fingerprint] = row.session_id
+
+    def _persist_revocation_to_db(self, session: SessionRecord, *, created_at: str) -> None:
+        from backend.persistence_platform.db.base import utc_now
+        from backend.persistence_platform.db.repositories import (
+            AuditSqlRepository, AuthSessionSqlRepository,
+        )
+        from backend.persistence_platform.db.session import session_scope
+
+        with session_scope(self.db_manager) as db_sess:
+            AuthSessionSqlRepository(db_sess).put(
+                session_id=session.session_id,
+                user_id=session.user_id,
+                token_fingerprint=session.token_fingerprint,
+                status="revoked",
+                version=session.version.version,
+                lineage_id=session.lineage_id,
+                audit_head=session.audit_head,
+                revoked_at=utc_now(),
+            )
+            AuditSqlRepository(db_sess).append(
+                stream_key=f"auth_session:{session.session_id}",
+                kind="session_revoked",
+                payload={"session_id": session.session_id, "user_id": session.user_id},
+                actor_user_id=session.user_id,
+                actor_label=session.user_id,
+                created_at_str=created_at,
+            )
 
     # --- internals ------------------------------------------------------------
     def _assemble_session(self, *, session_id, user_id, token_fingerprint, status, previous,

@@ -16,6 +16,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
+import threading
 from typing import Any
 
 from ml.provenance import hash_obj  # allowed: backend -> ml
@@ -47,6 +49,17 @@ class StorageEngine:
     def __init__(self, root: str):
         self.root = os.path.abspath(root)
         os.makedirs(self.root, exist_ok=True)
+        self._locks_guard = threading.Lock()
+        self._key_locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, ns: str, key: str) -> threading.Lock:
+        token = f"{ns}:{_safe_key(key)}"
+        with self._locks_guard:
+            lock = self._key_locks.get(token)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[token] = lock
+            return lock
 
     # --- paths ----------------------------------------------------------------
     def _ns_dir(self, namespace: str) -> str:
@@ -66,11 +79,32 @@ class StorageEngine:
         ns = namespace.value if isinstance(namespace, StorageNamespace) else str(namespace)
         data = _canonical_bytes(obj)
         path = self._path(ns, key)
-        # atomic-ish write (write temp then replace) so a crash never leaves a half file
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, path)
+        parent = os.path.dirname(path)
+        prefix = f".{_safe_key(key)[:32]}."
+
+        with self._lock_for(ns, key):
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=parent,
+                    prefix=prefix,
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    tmp_path = fh.name
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
         checksum = _checksum(data)
         fingerprint = hash_obj(obj)
         storage_id = "storage+" + hash_obj({"namespace": ns, "key": key, "fingerprint": fingerprint})
